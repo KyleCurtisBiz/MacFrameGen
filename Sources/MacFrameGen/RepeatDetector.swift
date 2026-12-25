@@ -34,19 +34,31 @@ struct RepeatDetector {
         threshold = best >= 1.7 ? min(at, 3) : 0
     }
 
-    /// Mean absolute brightness difference on a sparse grid. Small values mean "same frame again".
+    /// Mean absolute brightness difference on a sparse grid. Handles both NV12 (`420v`) and native packed YUY2 (`yuvs`/`2vuy`).
     static func difference(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Double {
         CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-        guard let ra = CVPixelBufferGetBaseAddressOfPlane(a, 0), let rb = CVPixelBufferGetBaseAddressOfPlane(b, 0) else { return 255 }
-        let pa = ra.assumingMemoryBound(to: UInt8.self), pb = rb.assumingMemoryBound(to: UInt8.self)
-        let sa = CVPixelBufferGetBytesPerRowOfPlane(a, 0), sb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
-        let w = min(CVPixelBufferGetWidthOfPlane(a, 0), CVPixelBufferGetWidthOfPlane(b, 0))
-        let h = min(CVPixelBufferGetHeightOfPlane(a, 0), CVPixelBufferGetHeightOfPlane(b, 0))
+        func lumaView(_ pb: CVPixelBuffer) -> (ptr: UnsafeMutablePointer<UInt8>, stride: Int, stepX: Int, offsetX: Int, w: Int, h: Int)? {
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            if fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 {
+                guard let r = CVPixelBufferGetBaseAddress(pb) else { return nil }
+                return (r.assumingMemoryBound(to: UInt8.self), CVPixelBufferGetBytesPerRow(pb), 2,
+                        fmt == kCVPixelFormatType_422YpCbCr8 ? 1 : 0, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+            }
+            guard let r = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return nil }
+            return (r.assumingMemoryBound(to: UInt8.self), CVPixelBufferGetBytesPerRowOfPlane(pb, 0), 1, 0,
+                    CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0))
+        }
+        guard let va = lumaView(a), let vb = lumaView(b) else { return 255 }
+        let w = min(va.w, vb.w), h = min(va.h, vb.h)
         var sum = 0, n = 0, y = 0
         while y < h {
             var x = 0
-            while x < w { sum += abs(Int(pa[y * sa + x]) - Int(pb[y * sb + x])); n += 1; x += 6 }
+            while x < w {
+                let la = Int(va.ptr[y * va.stride + x * va.stepX + va.offsetX])
+                let lb = Int(vb.ptr[y * vb.stride + x * vb.stepX + vb.offsetX])
+                sum += abs(la - lb); n += 1; x += 6
+            }
             y += 6
         }
         return n == 0 ? 255 : Double(sum) / Double(n)

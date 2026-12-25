@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", mode = "frameGenMode", upscale = "upscaler"
+        static let gen = "frameGeneration", mode = "frameGenMode", upscale = "upscaler", tuneCard = "autoTuneMS213x"
         static let turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Key.gen: true,
             Key.mode: FrameGenMode.predict2x.rawValue,
             Key.upscale: true,
+            Key.tuneCard: true,
             Key.turbo: true,
             Key.even: true,
             Key.display: true,
@@ -176,6 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             _ = await AVCaptureDevice.requestAccess(for: .audio)
             let c = CardSource()
+            c.autoTuneMS213x = defaults.bool(forKey: Key.tuneCard)
+            c.onTunerLog = { [weak me = self] msg in
+                DispatchQueue.main.async { me?.log(msg) }
+            }
             do { try engine.start(card: c, device: device) } catch {
                 activeDevice = nil; card = nil
                 showMessage("Could not start \(device.localizedName):\n\(error.localizedDescription)")
@@ -309,6 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast interpolation \(engine.turbo ? "on" : "off")") }
+    @objc private func toggleTuneCard() {
+        let next = !defaults.bool(forKey: Key.tuneCard)
+        defaults.set(next, forKey: Key.tuneCard)
+        card?.autoTuneMS213x = next
+        hud.say("MS213x low-latency tune \(next ? "on" : "off") (applies on reconnect)")
+    }
     @objc private func togglePacing() { engine.evenPacing.toggle(); defaults.set(engine.evenPacing, forKey: Key.even); hud.say("Even frame pacing \(engine.evenPacing ? "on" : "off")") }
     @objc private func toggleDisplay() {
         hud.visible.toggle(); defaults.set(hud.visible, forKey: Key.display)
@@ -384,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         add(c)
 
         let adv = NSMenu(title: "Advanced")
+        item(adv, "Tune MS213x Card for Low Latency", #selector(toggleTuneCard), "", bare: false, target: self)
         item(adv, "Fast Interpolation (keeps one CPU core busy)", #selector(toggleTurbo), "", bare: false, target: self)
         item(adv, "Even Frame Pacing (Interpolation mode)", #selector(togglePacing), "", bare: false, target: self)
         adv.addItem(.separator())
@@ -424,6 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectPredict4x): item.state = engine.mode == .predict4x ? .on : .off
         case #selector(selectInterpolate): item.state = engine.mode == .interpolate ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
+        case #selector(toggleTuneCard): item.state = defaults.bool(forKey: Key.tuneCard) ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off
         case #selector(toggleDisplay): item.state = hud.visible ? .on : .off

@@ -217,11 +217,15 @@ final class Engine {
         let activeMode = mode
         let useGen = genOn
 
-        // Copy into a private Metal-compatible buffer so the capture driver can immediately recycle its pool buffer.
-        guard let cur = (useGen && activeMode == .interpolate && ensureInterpolator())
-            ? generator.copy(pb)
-            : predictor.copy(pb)
-        else { return }
+        // Copy (or GPU-convert native YUY2 -> NV12 in 0.07 ms) into a private Metal-compatible NV12 buffer so
+        // the capture driver can immediately recycle its pool buffer.
+        guard let nv12 = predictor.copy(pb) else { return }
+        let cur: CVPixelBuffer
+        if useGen && activeMode == .interpolate && ensureInterpolator(), let gBuf = generator.copy(nv12) {
+            cur = gBuf
+        } else {
+            cur = nv12
+        }
         tagBT709(cur)
 
         let gap = prev == nil ? 0 : cap - prevCap

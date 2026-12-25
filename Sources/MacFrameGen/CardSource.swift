@@ -21,6 +21,10 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private weak var engine: Engine?
     private(set) var audioOut: AVCaptureAudioPreviewOutput?
     private(set) var summary = ""
+    private let tuner = MS213xTuner()
+    private var didTune = false
+    var autoTuneMS213x = true
+    var onTunerLog: ((String) -> Void)?
 
     // MARK: Finding devices
 
@@ -68,6 +72,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func start(device: AVCaptureDevice, format f: Format, width: Int, height: Int, queue: DispatchQueue, engine: Engine) throws {
         stop()
         self.engine = engine
+        didTune = false
 
         session.beginConfiguration()
         for i in session.inputs { session.removeInput(i) }
@@ -87,12 +92,19 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         summary = "\(device.localizedName): \(f.width)x\(f.height) at \(Int(f.fps.rounded())) fps, \(f.subtype) \(f.compressed ? "(COMPRESSED mode)" : "(uncompressed)")"
 
         let out = AVCaptureVideoDataOutput()
+        // Keep the card's native pixel format when uncompressed 4:2:0 or 4:2:2 (YUY2/UYVY) matches our size,
+        // avoiding macOS CoreMedia software pixel-format conversion (FramePredictor converts YUY2 on GPU in 0.07 ms).
+        let nativeSize = (width == f.width && height == f.height)
+        let pixFmt: OSType = {
+            if nativeSize && f.subtype == "yuvs" { return kCVPixelFormatType_422YpCbCr8_yuvs }
+            if nativeSize && f.subtype == "2vuy" { return kCVPixelFormatType_422YpCbCr8 }
+            return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }()
         var settings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: pixFmt,
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
-        // Only ask CoreMedia to resize if processing dimensions differ from the card's native format.
-        if width != f.width || height != f.height {
+        if !nativeSize {
             settings[kCVPixelBufferWidthKey as String] = width
             settings[kCVPixelBufferHeightKey as String] = height
         }
@@ -132,12 +144,18 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     func stop() {
+        if didTune { tuner.restoreSync(); didTune = false }
         if session.isRunning { session.stopRunning() }
         if audioSession.isRunning { audioSession.stopRunning() }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        if autoTuneMS213x && !didTune {
+            didTune = true
+            let logCb = onTunerLog
+            tuner.tuneAsync { msg in logCb?(msg) }
+        }
         var t = CMSampleBufferGetPresentationTimeStamp(sb)
         if let clk = session.synchronizationClock { t = CMSyncConvertTime(t, from: clk, to: CMClockGetHostTimeClock()) }
         engine?.submit(pb, t.seconds)

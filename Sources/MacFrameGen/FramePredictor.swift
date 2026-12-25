@@ -30,6 +30,7 @@ final class FramePredictor {
     private let pFill: MTLComputePipelineState
     private let pSmoothH: MTLComputePipelineState
     private let pSynth: MTLComputePipelineState
+    private let pYuy2ToNV12: MTLComputePipelineState
     private let meshPipe: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
 
@@ -68,12 +69,13 @@ final class FramePredictor {
               let pPyr = mkP("pyramidFlowLevel"), let pMed = mkP("vectorMedian3x3"), let pSmooth = mkP("smoothFlowLevel"),
               let pHud = mkP("updateHudMap"), let pToMesh = mkP("flowToMeshField"),
               let pFill = mkP("fillFlowHoles"), let pSmoothH = mkP("smoothHoleFlow"), let pSynth = mkP("finalSynthesize"),
+              let pYuy2 = mkP("yuy2ToNV12"),
               let vFn = lib.makeFunction(name: "meshWarpVert"), let fFn = lib.makeFunction(name: "meshWarpFrag")
         else { return nil }
         self.pPack = pPack; self.pDown = pDown; self.pCensus = pCensus
         self.pPyr = pPyr; self.pMed = pMed; self.pSmooth = pSmooth
         self.pHud = pHud; self.pToMesh = pToMesh
-        self.pFill = pFill; self.pSmoothH = pSmoothH; self.pSynth = pSynth
+        self.pFill = pFill; self.pSmoothH = pSmoothH; self.pSynth = pSynth; self.pYuy2ToNV12 = pYuy2
 
         let rDesc = MTLRenderPipelineDescriptor()
         rDesc.vertexFunction = vFn; rDesc.fragmentFunction = fFn
@@ -185,8 +187,17 @@ final class FramePredictor {
         return b
     }
 
+    /// Copies an incoming NV12 or native packed YUY2 (`yuvs` / `2vuy`) frame into a private Metal-compatible NV12 buffer.
+    /// Packed YUY2 converts directly on the GPU in ~0.07 ms, avoiding macOS CoreMedia's software color conversion.
     func copy(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         guard let dst = newBuffer() else { return nil }
+        let fmt = CVPixelBufferGetPixelFormatType(src)
+        if fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 {
+            if copyYUY2ToNV12GPU(src, dst: dst, isUYVY: fmt == kCVPixelFormatType_422YpCbCr8) {
+                tagBT709(dst)
+                return dst
+            }
+        }
         CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
         for p in 0..<2 {
             guard let s = CVPixelBufferGetBaseAddressOfPlane(src, p), let d = CVPixelBufferGetBaseAddressOfPlane(dst, p) else { continue }
@@ -197,6 +208,30 @@ final class FramePredictor {
         CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, [])
         tagBT709(dst)
         return dst
+    }
+
+    private func copyYUY2ToNV12GPU(_ src: CVPixelBuffer, dst: CVPixelBuffer, isUYVY: Bool) -> Bool {
+        guard let cache = texCache else { return false }
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        guard w == width, h == height, w >= 2 else { return false }
+        var srcCV: CVMetalTexture?
+        // Map packed 4:2:2 buffer (4 bytes per 2 pixels) as (w/2 x h) RGBA8 texture:
+        //   yuvs (YUY2): R=Y0, G=Cb, B=Y1, A=Cr
+        //   2vuy (UYVY): R=Cb, G=Y0, B=Cr, A=Y1
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, src, nil, .rgba8Unorm, w / 2, h, 0, &srcCV)
+        guard let srcCV, let sTex = CVMetalTextureGetTexture(srcCV),
+              let (dY, ky) = makeTex(dst, 0, .r8Unorm), let (dC, kc) = makeTex(dst, 1, .rg8Unorm),
+              let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder()
+        else { return false }
+        var uyvyFlag: Int32 = isUYVY ? 1 : 0
+        e.setTexture(sTex, index: 0); e.setTexture(dY, index: 1); e.setTexture(dC, index: 2)
+        e.setBytes(&uyvyFlag, length: 4, index: 0)
+        disp(e, pYuy2ToNV12, w / 2, h)
+        e.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        _ = (srcCV, ky, kc)
+        return cb.error == nil
     }
 
     /// Fast single-command-buffer 2x prediction (computes flow + mesh + synthesizes `phase` in one GPU submit).
@@ -423,7 +458,7 @@ final class FramePredictor {
 
             e2.setTexture(yB, index: 0); e2.setTexture(cB, index: 1); e2.setTexture(ta, index: 2)
             e2.setTexture(hud, index: 3); e2.setTexture(yB, index: 4); e2.setTexture(cB, index: 5)
-            e2.setTexture(oY, index: 6); e2.setTexture(oC, index: 7)
+            e2.setTexture(oY, index: 6); e2.setTexture(oC, index: 7); e2.setTexture(mf, index: 8)
             disp(e2, pSynth, width, height)
             e2.endEncoding()
         }
@@ -453,6 +488,28 @@ final class FramePredictor {
         int   meshW;
         int   meshH;
     };
+
+    // Zero-copy GPU conversion of native packed YUY2 (yuvs) or UYVY (2vuy) -> NV12 (~0.07 ms at 1080p)
+    kernel void yuy2ToNV12(texture2d<float, access::read> packed [[texture(0)]],
+                           texture2d<float, access::write> outY [[texture(1)]],
+                           texture2d<float, access::write> outC [[texture(2)]],
+                           constant int &isUYVY [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+        uint pw = packed.get_width(), ph = packed.get_height();
+        if (gid.x >= pw || gid.y >= ph) return;
+        float4 p = packed.read(gid);
+        float y0 = (isUYVY != 0) ? p.g : p.r;
+        float y1 = (isUYVY != 0) ? p.a : p.b;
+        outY.write(float4(y0, 0, 0, 0), uint2(gid.x * 2u, gid.y));
+        outY.write(float4(y1, 0, 0, 0), uint2(gid.x * 2u + 1u, gid.y));
+        if ((gid.y & 1u) == 0u) {
+            float4 pNext = packed.read(uint2(gid.x, min(gid.y + 1u, ph - 1u)));
+            float2 c0 = (isUYVY != 0) ? float2(p.r, p.b) : float2(p.g, p.a);
+            float2 c1 = (isUYVY != 0) ? float2(pNext.r, pNext.b) : float2(pNext.g, pNext.a);
+            float2 cAvg = 0.5 * (c0 + c1);
+            outC.write(float4(cAvg.x, cAvg.y, 0, 0), uint2(gid.x, gid.y >> 1));
+        }
+    }
 
     kernel void packNV12Half(texture2d<float, access::sample> yT [[texture(0)]],
                              texture2d<float, access::sample> cT [[texture(1)]],
@@ -519,15 +576,20 @@ final class FramePredictor {
 
         float3 bPatch[9];
         uint   cbPatch[9];
+        float bMinY = 1.0, bMaxY = 0.0;
         int k = 0;
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
                 uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(p.w - 1, p.h - 1)));
-                bPatch[k] = yccB.read(q).rgb;
+                float3 v = yccB.read(q).rgb;
+                bPatch[k] = v;
                 cbPatch[k] = cB.read(q).r;
+                bMinY = min(bMinY, v.x);
+                bMaxY = max(bMaxY, v.x);
                 k++;
             }
         }
+        float patchContrast = bMaxY - bMinY;
 
         auto evalRaw = [&](int2 shift) -> float {
             int2 baseA = int2(gid) + shift;
@@ -563,14 +625,20 @@ final class FramePredictor {
             cands[4] = prevFlow.sample(sLin, uv + float2(0.0, -2.0 * cInv.y)).xy * 2.0;
             cands[5] = (p.hasTemporal != 0) ? (tempFlow.sample(sLin, uv).xy * tempScale) : float2(0.0);
 
+            // On flat/low-texture surfaces (dark road shadows, flat white paint, sky), trust coarse centerF strongly
+            // so flat patches never splinter or falsely snap to zero motion!
+            float neighborPen = (patchContrast < 0.05) ? 0.05 : 0.015;
             for (int i = 0; i < 6; i++) {
                 int2 sh = int2(round(cands[i]));
-                float pen = (i == 0) ? 0.0 : (i == 5 ? 0.012 : 0.015);
+                float pen = (i == 0) ? 0.0 : (i == 5 ? 0.012 : neighborPen);
                 float c = evalRaw(sh) + pen;
                 if (c < bestSeedCost) { bestSeedCost = c; bestSeed = sh; }
             }
-            float c0 = evalRaw(int2(0, 0)) + 0.025;
-            if (c0 < bestSeedCost) { bestSeedCost = c0; bestSeed = int2(0, 0); }
+            // Only test (0,0) static jump when patch has real visual texture (prevents flat moving shadows snapping to 0!)
+            if (patchContrast > 0.075) {
+                float c0 = evalRaw(int2(0, 0)) + 0.045;
+                if (c0 < bestSeedCost) { bestSeedCost = c0; bestSeed = int2(0, 0); }
+            }
         } else {
             bestSeed = int2(0, 0);
             bestSeedCost = evalRaw(bestSeed);
@@ -585,10 +653,11 @@ final class FramePredictor {
         int2 bestShift = bestSeed;
         float bestCost = 1e9;
         float2 regAnchor = float2(bestSeed);
+        float effSmoothW = (patchContrast < 0.045) ? (p.smoothW * 4.5) : p.smoothW;
         for (int dy = -R; dy <= R; dy++) {
             for (int dx = -R; dx <= R; dx++) {
                 int2 sh = bestSeed + int2(dx, dy);
-                float reg = p.smoothW * length(float2(sh) - regAnchor);
+                float reg = effSmoothW * length(float2(sh) - regAnchor);
                 float c = evalRaw(sh) + reg;
                 if (c < bestCost) { bestCost = c; bestShift = sh; }
             }
@@ -642,16 +711,30 @@ final class FramePredictor {
         if (gid.x >= w || gid.y >= h) return;
         float4 c = flowIn.read(gid);
         float3 colC = yccB.read(gid).rgb;
+        // Estimate local luma contrast in 3x3: on flat dark/bright surfaces (shadows, tires, white paint),
+        // relax the flow-difference gate so coherent neighboring motion smooths away Swiss-cheese noise!
+        float yLo = colC.x, yHi = colC.x;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
+                float yq = yccB.read(q).r;
+                yLo = min(yLo, yq); yHi = max(yHi, yq);
+            }
+        }
+        bool isFlat = (yHi - yLo) < 0.055;
+        float colGain = isFlat ? 5.0 : 12.0;
+        float dfGain  = isFlat ? 0.08 : 0.30;
+
         float2 acc = float2(0.0); float wSum = 0.0;
         for (int dy = -2; dy <= 2; dy++) {
             for (int dx = -2; dx <= 2; dx++) {
                 uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
                 float4 n = flowIn.read(q);
                 float3 colQ = yccB.read(q).rgb;
-                float3 dc = (colQ - colC) * float3(12.0, 20.0, 20.0);
-                float df = length(n.xy - c.xy) * 0.35;
-                float conf = exp(-n.z * 2.5);
-                float wt = conf * exp(-dot(dc, dc) - df*df - 0.12*float(dx*dx + dy*dy));
+                float3 dc = (colQ - colC) * float3(colGain, 16.0, 16.0);
+                float df = length(n.xy - c.xy) * dfGain;
+                float conf = exp(-n.z * 3.5);
+                float wt = conf * exp(-dot(dc, dc) - df*df - 0.10*float(dx*dx + dy*dy));
                 acc += wt * n.xy; wSum += wt;
             }
         }
@@ -673,9 +756,19 @@ final class FramePredictor {
         float flMag = length(flowFine.sample(s, uv).xy * scale);
         float prev = prevHud.read(gid).r;
         float cur = prev;
-        if (diff < 1.8) cur = min(1.0, prev + (flMag < 2.5 ? 0.35 : 0.18));
-        else if (diff > 4.5) cur = max(0.0, prev - 0.65);
-        else cur = max(0.0, prev - 0.20);
+        if (diff < 1.8) {
+            cur = min(1.0, prev + (flMag < 2.5 ? 0.35 : 0.18));
+        } else if (diff < 3.2 && flMag < 2.2) {
+            // Gentle accumulation for translucent/scrolling HUD boxes (e.g. minimaps)
+            cur = min(1.0, prev + 0.12);
+        } else if (prev >= 0.78 && diff < 12.0 && flMag < 4.5) {
+            // Hysteresis: established translucent HUD pixels resist single-frame shine-through from passing cars
+            cur = max(0.0, prev - 0.18);
+        } else if (diff > 4.5) {
+            cur = max(0.0, prev - 0.65);
+        } else {
+            cur = max(0.0, prev - 0.20);
+        }
         nextHud.write(float4(cur, 0, 0, 0), gid);
     }
 
@@ -697,19 +790,23 @@ final class FramePredictor {
 
         const float2 pOffs[5] = { float2(0,0), float2(-2,-2), float2(2,-2), float2(-2,2), float2(2,2) };
         float errFlow = 0.0, errZero = 0.0;
+        float yMin = 1.0, yMax = 0.0;
         for (int k = 0; k < 5; k++) {
             float2 q = pos + pOffs[k];
             float yb = yB.sample(sLin, clamp(q * invSize, float2(0.0), float2(1.0))).r;
             float yaF = yA.sample(sLin, clamp((q + fba) * invSize, float2(0.0), float2(1.0))).r;
             float ya0 = yA.sample(sLin, clamp(q * invSize, float2(0.0), float2(1.0))).r;
+            yMin = min(yMin, yb); yMax = max(yMax, yb);
             errFlow += abs(yb - yaF);
             errZero += abs(yb - ya0);
         }
         errFlow = (errFlow / 5.0) * 255.0;
         errZero = (errZero / 5.0) * 255.0;
+        float localRange = (yMax - yMin) * 255.0;
 
         float hud = hudMap.sample(sLin, uv).r;
-        bool isStatic = (hud >= 0.72) || (errZero < 2.2 && errZero + 4.5 < errFlow);
+        // Only snap non-HUD vertices to static (0,0) when there is real local texture (never lock flat dark road shadows!)
+        bool isStatic = (hud >= 0.72) || (localRange > 10.0 && errZero < 2.0 && errZero + 5.5 < errFlow);
 
         bool isHudInterior = false;
         if (hud < 0.72 && length(fba) < 4.0 && errZero < 9.0) {
@@ -761,11 +858,29 @@ final class FramePredictor {
         else { tV[0]=uint2(qx+1,qy); tV[1]=uint2(qx+1,qy+1); tV[2]=uint2(qx,qy+1); ci=lid-3u; }
         float4 f0 = meshField.read(tV[0]), f1 = meshField.read(tV[1]), f2 = meshField.read(tV[2]);
         float maxJump = max(length(f0.xy - f1.xy), max(length(f1.xy - f2.xy), length(f2.xy - f0.xy)));
+        float maxSp = max(length(f0.xy), max(length(f1.xy), length(f2.xy)));
+        float effTear = p.tearThresh + 0.14 * min(maxSp, 100.0);
+
+        // Compute warped 2D triangle signed area in pixel space: cull folded/inside-out AND over-stretched triangles!
+        float2 size = float2(p.w, p.h);
+        float2 invMesh = 1.0 / float2(p.meshW - 1, p.meshH - 1);
+        float2 s0 = float2(tV[0]) * invMesh * (size - 1.0) + 0.5;
+        float2 s1 = float2(tV[1]) * invMesh * (size - 1.0) + 0.5;
+        float2 s2 = float2(tV[2]) * invMesh * (size - 1.0) + 0.5;
+        float2 d0 = s0 + p.t * f0.xy;
+        float2 d1 = s1 + p.t * f1.xy;
+        float2 d2 = s2 + p.t * f2.xy;
+        float origArea = ((size.x - 1.0) * invMesh.x) * ((size.y - 1.0) * invMesh.y);
+        float det = (d1.x - d0.x) * (d2.y - d0.y) - (d1.y - d0.y) * (d2.x - d0.x);
+
         MeshVOut out;
-        if (maxJump > p.tearThresh) { out.pos = float4(2,2,2,1); out.srcPos = 0; out.speed = 0; return out; }
-        uint2 vc = tV[ci]; float4 fc = (ci==0u)?f0:((ci==1u)?f1:f2);
-        float2 size = float2(p.w, p.h), uv = float2(vc) / float2(p.meshW - 1, p.meshH - 1);
-        float2 srcPos = uv * (size - 1.0) + 0.5, disp = p.t * fc.xy, dstPos = srcPos + disp;
+        if (maxJump > effTear || det <= 0.12 * origArea || det >= 3.0 * origArea) {
+            out.pos = float4(2,2,2,1); out.srcPos = 0; out.speed = 0; return out;
+        }
+        float2 srcPos = (ci == 0u) ? s0 : ((ci == 1u) ? s1 : s2);
+        float2 dstPos = (ci == 0u) ? d0 : ((ci == 1u) ? d1 : d2);
+        float4 fc = (ci == 0u) ? f0 : ((ci == 1u) ? f1 : f2);
+        float2 disp = dstPos - srcPos;
         out.pos = float4(dstPos.x/size.x*2.0 - 1.0, 1.0 - dstPos.y/size.y*2.0, clamp(1.0 - fc.z/10000.0, 0.001, 0.999), 1.0);
         out.srcPos = srcPos; out.speed = length(disp);
         return out;
@@ -831,25 +946,78 @@ final class FramePredictor {
                                 texture2d<float, access::read> cBRaw [[texture(5)]],
                                 texture2d<float, access::write> outY [[texture(6)]],
                                 texture2d<float, access::write> outC [[texture(7)]],
+                                texture2d<float, access::sample> meshField [[texture(8)]],
                                 constant WarpP &p [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float2 inv = 1.0 / float2(p.w, p.h);
+        float2 size = float2(p.w, p.h), inv = 1.0 / size;
         float hud = hudMap.read(gid).r;
         float4 tf = targetFlow.read(gid);
         float2 u = (tf.z > 0.5) ? tf.xy : float2(0.0);
+        bool isHole = (tf.z < 0.85) && (hud < 0.72);
         float2 srcPos = float2(gid) + 0.5 + ((hud >= 0.72) ? float2(0.0) : u);
         float2 uv = clamp(srcPos * inv, 0.5 * inv, 1.0 - 0.5 * inv);
 
-        float yVal = yB.sample(s, uv).r;
+        float yVal;
+        bool useCleanBg = false;
+        float2 cleanC = float2(0.5);
+
+        if (isHole && p.t > 0.05) {
+            // Occlusion-verified hole inpainting: check whether srcPos in Frame B actually belongs
+            // to a DIFFERENT foreground object (e.g. a bumper or exhaust pipe covering the newly revealed road!).
+            float2 vBg = -u / p.t;
+            float2 srcVel = meshField.sample(s, uv).xy;
+            if (length(srcVel - vBg) > 10.0) {
+                const float2 dirs[8] = {
+                    float2(1,0), float2(-1,0), float2(0,1), float2(0,-1),
+                    float2(0.707,0.707), float2(-0.707,0.707), float2(0.707,-0.707), float2(-0.707,-0.707)
+                };
+                const float radii[5] = { 8.0, 16.0, 28.0, 44.0, 64.0 };
+                float yAcc = 0.0, wAcc = 0.0;
+                float2 cAcc = float2(0.0);
+                for (int d = 0; d < 8; d++) {
+                    for (int r = 0; r < 5; r++) {
+                        float2 candPos = srcPos + dirs[d] * radii[r];
+                        if (candPos.x < 0.5 || candPos.x >= size.x - 0.5 || candPos.y < 0.5 || candPos.y >= size.y - 0.5) break;
+                        float2 candUV = candPos * inv;
+                        float2 candVel = meshField.sample(s, candUV).xy;
+                        float velDiff = length(candVel - vBg);
+                        if (velDiff <= 10.0) {
+                            float w = exp(-0.045 * radii[r] - 0.12 * velDiff);
+                            yAcc += w * yB.sample(s, candUV).r;
+                            cAcc += w * cB.sample(s, candUV).rg;
+                            wAcc += w;
+                            break;
+                        }
+                    }
+                }
+                if (wAcc > 1e-4) {
+                    yVal = yAcc / wAcc;
+                    cleanC = cAcc / wAcc;
+                    useCleanBg = true;
+                } else {
+                    yVal = yB.sample(s, uv).r;
+                }
+            } else {
+                yVal = yB.sample(s, uv).r;
+            }
+        } else {
+            yVal = yB.sample(s, uv).r;
+        }
+
         if (hud >= 0.48 && hud < 0.72) yVal = mix(yVal, yBRaw.read(gid).r, (hud - 0.48) / 0.24);
         outY.write(float4(yVal, 0, 0, 0), gid);
 
         if ((gid.x & 1) == 0 && (gid.y & 1) == 0) {
-            float2 cPos = float2(gid) + 1.0 + ((hud >= 0.72) ? float2(0.0) : u);
-            float2 cuv = clamp(cPos * inv, 0.5 * inv, 1.0 - 0.5 * inv);
-            float2 cVal = cB.sample(s, cuv).rg;
+            float2 cVal;
+            if (useCleanBg) {
+                cVal = cleanC;
+            } else {
+                float2 cPos = float2(gid) + 1.0 + ((hud >= 0.72) ? float2(0.0) : u);
+                float2 cuv = clamp(cPos * inv, 0.5 * inv, 1.0 - 0.5 * inv);
+                cVal = cB.sample(s, cuv).rg;
+            }
             if (hud >= 0.48 && hud < 0.72) cVal = mix(cVal, cBRaw.read(gid / 2).rg, (hud - 0.48) / 0.24);
             outC.write(float4(cVal.x, cVal.y, 0, 0), gid / 2);
         }
