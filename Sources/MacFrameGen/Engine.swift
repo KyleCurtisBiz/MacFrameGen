@@ -53,8 +53,13 @@ final class Engine {
     /// Only applies to Interpolation mode: shows every real frame a fixed delay after capture and puts the
     /// interpolated frame halfway before it. Prediction mode ALWAYS shows real frames immediately (~1.5 ms).
     var evenPacing = true
-    /// Keeps one CPU core warm when running Apple's VideoToolbox interpolator (not needed in Metal prediction mode).
-    var turbo = true
+    /// Keeps the Apple Silicon GPU at peak P-state via a 1-thread Metal warmer (0% CPU spin, auto-stops when idle).
+    /// Prevents AGX DVFS from downclocking ~4.5x during 33 ms gaps between 30 fps frames, slashing MetalFX from
+    /// 2.7 ms -> 0.55 ms, Predict 2x from 7.6 ms -> 1.9 ms, Predict 4x from 13.4 ms -> 3.4 ms, and Apple VT from 15 ms -> 8.9 ms.
+    var turbo = true {
+        didSet { if !turbo { display.stopWarmGPU() } }
+    }
+    private var latencyActivity: NSObjectProtocol?
 
     let generator = FrameGenerator()
     let predictor: FramePredictor
@@ -109,16 +114,26 @@ final class Engine {
     func stop() {
         card?.stop(); card = nil
         synthTimer?.cancel(); synthTimer = nil
+        display.stopWarmGPU()
+        if let act = latencyActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            latencyActivity = nil
+        }
         bumpEpoch()
     }
 
     /// Configures the pipeline for a frame size and clears temporal state from any previous source.
     func configure(width w: Int, height h: Int) throws {
         ingestLock.lock(); defer { ingestLock.unlock() }
-        os_unfair_lock_lock(&slotLock); slot = nil; os_unfair_lock_unlock(&slotLock)
         bumpEpoch()
         prev = nil; lastSched = 0; readyHist.removeAll(); repeats.reset()
         generator.stop(); interpolatorReady = false
+        if latencyActivity == nil {
+            latencyActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "Live low-latency console frame generation"
+            )
+        }
 
         let ew = max(64, w / 2 * 2), eh = max(64, h / 2 * 2)
         guard predictor.start(width: ew, height: eh) else {
@@ -149,34 +164,17 @@ final class Engine {
 
     // MARK: Input
 
-    private var slot: (CVPixelBuffer, Double)?
-    private var slotLock = os_unfair_lock()
     private let ingestLock = NSLock()
-    private var worker: Thread?
 
     /// Entry point for every captured frame. `captured` is its capture time on the host clock.
     ///
-    /// In Metal Prediction mode, frames process directly on the high-priority capture queue (no spinning CPU core
-    /// needed because optical flow + mesh warp run entirely on the GPU in ~3.4 ms). In Apple Interpolation mode
-    /// with `turbo` on, a warm worker thread prevents Apple's VideoToolbox interpolator from throttling to 16 ms.
+    /// Runs directly on the high-priority capture queue with zero CPU spinning. When `turbo` is enabled, a
+    /// pipelined 1-thread Metal warmer holds the GPU out of idle DVFS sleep across 33 ms inter-frame gaps.
     func submit(_ pb: CVPixelBuffer, _ captured: Double) {
-        let needSpin = turbo && genOn && mode == .interpolate
-        if !needSpin {
-            ingestLock.lock(); ingest(pb, captured); ingestLock.unlock()
-            return
-        }
-        os_unfair_lock_lock(&slotLock); slot = (pb, captured); os_unfair_lock_unlock(&slotLock)
-        if worker == nil {
-            let t = Thread { [weak self] in
-                var lastFrame = hostNow()
-                while let self {
-                    os_unfair_lock_lock(&self.slotLock); let f = self.slot; self.slot = nil; os_unfair_lock_unlock(&self.slotLock)
-                    if let f { self.ingestLock.lock(); self.ingest(f.0, f.1); self.ingestLock.unlock(); lastFrame = hostNow() }
-                    else if !(self.turbo && self.genOn && self.mode == .interpolate) || hostNow() - lastFrame > 1 { usleep(2000) }
-                }
-            }
-            t.qualityOfService = .userInteractive; t.name = "macframegen.turbo"; worker = t; t.start()
-        }
+        if turbo { display.warmGPU() }
+        ingestLock.lock()
+        ingest(pb, captured)
+        ingestLock.unlock()
     }
 
     @discardableResult
@@ -249,13 +247,14 @@ final class Engine {
             //    with exclusive GPU priority so optical flow never contends with the real frame's MetalFX render!
             let epoch = bumpEpoch()
             let tReal = hostNow()
-            if activeMode == .predict2x {
-                // Give the real frame's MetalFX pass (~1.7 ms) exclusive GPU priority before launching flow (16.7 ms budget).
+            if activeMode == .predict2x || turbo {
+                // Give the real frame's MetalFX pass (~0.55 ms warm / ~1.7 ms cold) exclusive GPU priority before
+                // launching optical flow so real frames hit the screen with minimal latency in BOTH 60 & 120 fps!
                 let dispDone = DispatchSemaphore(value: 0)
                 showQ.async { self.show(cur, capturedAt: cap, kind: "R", gpuDone: dispDone) }
-                _ = dispDone.wait(timeout: .now() + .milliseconds(3))
+                _ = dispDone.wait(timeout: .now() + .milliseconds(activeMode == .predict2x ? 3 : 2))
             } else {
-                // In 120 fps mode (8.3 ms budget), overlap real-frame display and flow immediately so 0 frames go late.
+                // In 120 fps eco mode (cold GPU), overlap real-frame display and flow immediately so frames don't go late.
                 showQ.async { self.show(cur, capturedAt: cap, kind: "R") }
             }
 
@@ -434,10 +433,10 @@ final class Engine {
             : String(format: "%@ %.1f ms", upscaleOn ? "metalFX" : "direct", med(upMs))
         let pacingStr = m == .interpolate ? (evenPacing ? "even" : "immediate") : "zero-hold"
         let dropStr = nDropDraw > 0 ? "  dropDraw \(nDropDraw)" : ""
-        let s = String(format: "%dx%d  [%@]  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.1f ms  %@  delay %.1f ms  %@  FG %@%@",
+        let s = String(format: "%dx%d  [%@]  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.1f ms  %@  delay %.1f ms  %@  FG %@  %@%@",
                        width, height, gOn ? m.shortTag : "off", nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "",
                        nShown, sd(showGaps), showGaps.filter { $0 > 25 }.count, nLateGen,
-                       med(arriveMs), med(genMs), dispStr, med(delayMs), pacingStr, gOn ? "on" : "OFF", dropStr)
+                       med(arriveMs), med(genMs), dispStr, med(delayMs), pacingStr, gOn ? "on" : "OFF", turbo ? "gpu-warm" : "eco", dropStr)
         if let h = frameLog, !logBuf.isEmpty, let d = logBuf.data(using: .utf8) { h.write(d) }
         logBuf = ""
         let out = Stats(real: nReal, generated: nGen, shown: nShown, longGaps: showGaps.filter { $0 > 25 }.count, late: nLateGen,

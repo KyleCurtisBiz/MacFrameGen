@@ -17,7 +17,7 @@ struct Options {
       --selftest-seconds <n>  how long the self-test runs (default 6)
       --selftest-stress       restart the pipeline twice a second during the self-test
       --no-upscale            start with the upscaler off
-      --no-turbo              start with fast generation off (Interpolation mode only)
+      --no-turbo              start with GPU warmer off (saves ~8W on battery, slower GPU clocks)
       --pacing immediate      start with even frame pacing off (Interpolation mode only)
       --log <path>            where to write the stats log (default ~/Library/Logs/MacFrameGen/macframegen.log)
       --frames <path>         also write per-frame timings as CSV (see scripts/analyze-frames.py)

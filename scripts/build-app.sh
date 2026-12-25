@@ -34,6 +34,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+<key>LSSupportsGameMode</key><true/>
 <key>NSCameraUsageDescription</key><string>MacFrameGen reads video from your HDMI capture card.</string>
 <key>NSMicrophoneUsageDescription</key><string>MacFrameGen plays the game sound coming from your HDMI capture card.</string>
 </dict></plist>

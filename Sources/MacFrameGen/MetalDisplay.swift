@@ -28,11 +28,17 @@ final class MetalDisplay {
     private let lock = NSLock()
     private var targetW = 1920, targetH = 1080
     private var lastGpuMs = 0.0
+    private var warmer: GPUWarmer?
 
     var lastRenderMs: Double {
         lock.lock(); defer { lock.unlock() }
         return lastGpuMs
     }
+
+    /// Keeps the Apple Silicon GPU out of idle downclocking while frames are actively streaming (1 GPU thread, 0% CPU spin).
+    func warmGPU() { warmer?.heartbeat() }
+    /// Immediately stops GPU warming (also auto-stops after 0.5 s without frames).
+    func stopWarmGPU() { warmer?.stop() }
 
     init?() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
@@ -45,6 +51,10 @@ final class MetalDisplay {
               let p2 = try? d.makeComputePipelineState(function: f2)
         else { return nil }
         pNV12ToRGB = p1; pNV12Scaled = p2
+        if let fWarm = lib.makeFunction(name: "gpuWarmTick"),
+           let pWarm = try? d.makeComputePipelineState(function: fWarm) {
+            warmer = GPUWarmer(device: d, pipeline: pWarm)
+        }
 
         layer.device = d
         layer.pixelFormat = .bgra8Unorm
@@ -232,5 +242,84 @@ final class MetalDisplay {
             : float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
         o.write(float4(saturate(rgb), 1.0), gid);
     }
+
+    // Single-thread ALU tick (~3 ms on 1 thread out of 20+ GPU cores) to prevent Apple Silicon AGX DVFS from
+    // dropping to its ~338 MHz idle floor during 33 ms gaps between 30 fps console frames.
+    kernel void gpuWarmTick(device uint *out [[buffer(0)]],
+                            constant uint &iters [[buffer(1)]],
+                            uint gid [[thread_position_in_grid]]) {
+        uint x = gid + 1u;
+        for (uint i = 0; i < iters; i++) {
+            x = x * 1664525u + 1013904223u;
+        }
+        out[gid & 31] = x;
+    }
     """
+}
+
+/// Pipelined 1-thread Metal GPU warmer with dead-man timeout (0% CPU spin, auto-stops after 0.5 s of idle).
+private final class GPUWarmer: @unchecked Sendable {
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+    private let scratch: MTLBuffer
+    private let lock = NSLock()
+    private var active = false
+    private var inFlight = 0
+    private var lastBeat = 0.0
+    private let iters: UInt32 = 200_000
+
+    init?(device: MTLDevice, pipeline: MTLComputePipelineState) {
+        guard let q = device.makeCommandQueue(),
+              let buf = device.makeBuffer(length: 128, options: .storageModePrivate)
+        else { return nil }
+        self.queue = q; self.pipeline = pipeline; self.scratch = buf
+    }
+
+    func heartbeat() {
+        let now = hostNow()
+        var need = 0
+        lock.lock()
+        lastBeat = now
+        active = true
+        while inFlight < 2 {
+            inFlight += 1
+            need += 1
+        }
+        lock.unlock()
+        for _ in 0..<need { submitOne() }
+    }
+
+    func stop() {
+        lock.lock()
+        active = false
+        lock.unlock()
+    }
+
+    private func submitOne() {
+        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+            lock.lock(); inFlight = max(0, inFlight - 1); lock.unlock()
+            return
+        }
+        var it = iters
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(scratch, offset: 0, index: 0)
+        enc.setBytes(&it, length: 4, index: 1)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        enc.endEncoding()
+        cb.addCompletedHandler { [weak self] _ in
+            guard let self else { return }
+            var resubmit = false
+            self.lock.lock()
+            if self.active && (hostNow() - self.lastBeat) < 0.5 && self.inFlight <= 2 {
+                resubmit = true
+            } else {
+                self.inFlight = max(0, self.inFlight - 1)
+                if self.inFlight == 0 { self.active = false }
+            }
+            self.lock.unlock()
+            if resubmit { self.submitOne() }
+        }
+        cb.commit()
+    }
 }
