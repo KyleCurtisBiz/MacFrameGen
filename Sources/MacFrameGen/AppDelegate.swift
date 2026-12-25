@@ -1,13 +1,14 @@
 import AppKit
 import AVFoundation
+import QuartzCore
 import ScreenCaptureKit
 
 /// The window, the menus and the glue between the capture card and the engine.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     private let options: Options
     private var window: NSWindow!
-    private let layer = AVSampleBufferDisplayLayer()
+    private var display: MetalDisplay!
     private var engine: Engine!
     private var card: CardSource?
     private var activeDevice: AVCaptureDevice?
@@ -27,7 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", mode = "frameGenMode", upscale = "upscaler"
+        static let turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -37,12 +39,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationDidFinishLaunching(_ n: Notification) {
         openLog()
+        guard let disp = MetalDisplay(), let pred = FramePredictor() else {
+            fail("Could not initialize Metal graphics on this Mac.")
+            return
+        }
+        display = disp
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
-        engine = Engine(layer: layer)
+        defaults.register(defaults: [
+            Key.gen: true,
+            Key.mode: FrameGenMode.predict2x.rawValue,
+            Key.upscale: true,
+            Key.turbo: true,
+            Key.even: true,
+            Key.display: true,
+            Key.detail: false,
+        ])
+        engine = Engine(display: display, predictor: pred)
         engine.genOn = defaults.bool(forKey: Key.gen)
+        if let mStr = options.value("--mode"), let m = FrameGenMode(rawValue: mStr) {
+            engine.mode = m
+        } else if let saved = defaults.string(forKey: Key.mode), let m = FrameGenMode(rawValue: saved) {
+            engine.mode = m
+        }
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -52,7 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             engine.frameLog = FileHandle(forWritingAtPath: p)
         }
 
-        // Plain letter keys while the window is in front (the menus show the same letters).
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             let key = e.charactersIgnoringModifiers?.lowercased() ?? "", mods = e.modifierFlags
             let used = MainActor.assumeIsolated { self?.handleKey(key, mods) ?? false }
@@ -68,7 +87,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(deviceConnected(_:)), name: AVCaptureDevice.wasConnectedNotification, object: nil)
         nc.addObserver(self, selector: #selector(deviceDisconnected(_:)), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
-        // A capture session does not always come back by itself after the Mac sleeps or the card hiccups.
         nc.addObserver(self, selector: #selector(restartDevice), name: AVCaptureSession.runtimeErrorNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restartDevice), name: NSWorkspace.didWakeNotification, object: nil)
         startPreferredDevice()
@@ -76,9 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_ n: Notification) { engine?.stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+    func windowDidResize(_ notification: Notification) { updateOutputSize() }
 
     private func openLog() {
-        // One stats line per second. The file starts fresh on every launch.
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MacFrameGen")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let p = options.value("--log") ?? dir.appendingPathComponent("macframegen.log").path
@@ -99,12 +117,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         w.backgroundColor = .black
         w.contentAspectRatio = NSSize(width: 16, height: 9)
         w.isReleasedWhenClosed = false
+        w.delegate = self
+
         let v = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
         v.wantsLayer = true; v.layer?.backgroundColor = NSColor.black.cgColor
-        // Keep the picture's shape: a 16:9 picture on a 16:10 screen gets thin black bars in full screen.
-        layer.videoGravity = .resizeAspect; layer.frame = v.bounds
-        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        v.layer?.addSublayer(layer)
+        display.layer.frame = v.bounds
+        v.layer?.addSublayer(display.layer)
 
         message.font = .systemFont(ofSize: 18, weight: .medium)
         message.textColor = .white; message.alignment = .center
@@ -116,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         window = w
         hud = HUD(in: v)
 
-        // Asks the display for 120 Hz where it has it, so a frame handed over is shown within about 8 ms.
+        // Request 120 Hz on ProMotion displays so presented frames scan out within ~8 ms (and 120 fps mode runs smooth).
         let dl = v.displayLink(target: self, selector: #selector(displayTick(_:)))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         dl.add(to: .main, forMode: .common)
@@ -156,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 fail("Camera permission is needed to read the capture card.\n\nOpen System Settings > Privacy & Security > Camera, switch on MacFrameGen, then start it again.")
                 return
             }
-            _ = await AVCaptureDevice.requestAccess(for: .audio)     // for the card's sound; video still works if refused
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
             let c = CardSource()
             do { try engine.start(card: c, device: device) } catch {
                 activeDevice = nil; card = nil
@@ -167,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             card = c; activeDevice = device
             log("capture device: " + c.summary)
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
-            log("processing at \(engine.width)x\(engine.height)")
+            log("processing at \(engine.width)x\(engine.height) [mode \(engine.mode.shortTag)]")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
             window.contentAspectRatio = NSSize(width: engine.width, height: engine.height)
             showMessage(nil)
@@ -205,7 +223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if options.has("--selftest") { selfTestSeconds += 1; if selfTestSeconds >= Int(options.value("--selftest-seconds") ?? "") ?? 6 { NSApp.terminate(nil) } }
     }
 
-    /// Says so on screen when the card is connected but nothing useful is coming from it.
     private func checkSignal(_ s: Engine.Stats) {
         guard let d = activeDevice, !starting else { silentSeconds = 0; blackSeconds = 0; return }
         silentSeconds = s.arrived == 0 ? silentSeconds + 1 : 0
@@ -214,7 +231,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if silentSeconds >= 3 {
             w = "No picture from \(d.localizedName).\n\nCheck the HDMI cable and that the console is switched on."
         } else if blackSeconds >= 12 {
-            // Long enough that an ordinary loading screen does not trigger it.
             w = "The picture is black.\n\nIf it stays black, the console may be sending copy-protected video. On a PlayStation, turn HDCP off in Settings > System > HDMI."
         }
         if w != warning {
@@ -224,13 +240,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// Aims the upscaler at the largest box of the picture's shape that fits the window, in real pixels.
+    /// Fits the CAMetalLayer to the largest aspect-correct box inside the window and sets its exact real pixel size
+    /// so MetalFX writes directly into the drawable with zero stretching or extra copy.
     @objc private func updateOutputSize() {
-        guard let v = window.contentView, engine.height > 0 else { return }
+        guard let v = window?.contentView, engine != nil else { return }
+        let aspect: CGFloat = engine.height > 0 ? CGFloat(engine.width) / CGFloat(engine.height) : (16.0 / 9.0)
+        let bounds = v.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let boxW = min(bounds.width, bounds.height * aspect)
+        let boxH = boxW / aspect
+        let rect = CGRect(x: (bounds.width - boxW) * 0.5, y: (bounds.height - boxH) * 0.5, width: boxW, height: boxH)
         let sc = window.screen?.backingScaleFactor ?? 2
-        let aspect = CGFloat(engine.width) / CGFloat(engine.height)
-        let w = min(v.bounds.width, v.bounds.height * aspect)
-        engine.setOutputPixels(Int(w * sc), Int(w / aspect * sc))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        display.layer.contentsScale = sc
+        display.layer.frame = rect
+        CATransaction.commit()
+        engine.setOutputPixels(Int((boxW * sc).rounded()), Int((boxH * sc).rounded()))
     }
 
     private func runSelfTest() {
@@ -238,11 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let size = (options.value("--selftest-size") ?? "1920x1080").split(separator: "x").compactMap { Int($0) }
         let (w, h) = size.count == 2 ? (size[0], size[1]) : (1920, 1080)
         do { try engine.startSelfTest(file: options.value("--selftest-file"), fps: fps, width: w, height: h) } catch { fail("self-test: \(error.localizedDescription)"); return }
+        updateOutputSize()
         engine.setOutputPixels(3024, 1702)      // a 14-inch MacBook Pro's full-screen 16:9 box
         hud.live = true
-        log("self-test: \(Int(fps)) fps in a 60 Hz stream at \(engine.width)x\(engine.height), upscaling to 3024x1702")
+        log("self-test: \(Int(fps)) fps in a 60 Hz stream at \(engine.width)x\(engine.height) [mode \(engine.mode.shortTag)], upscaling to 3024x1702")
         if options.has("--selftest-stress") {
-            // Tears the pipeline down and rebuilds it while frames are flowing, as switching capture devices does.
             stressTimer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(stressTick), userInfo: nil, repeats: true)
         }
     }
@@ -258,6 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
         switch key {
         case "g": toggleGen()
+        case "m": cycleMode()
         case "u": toggleUpscale()
         case "a": toggleSound()
         case "s": toggleDisplay()
@@ -267,9 +294,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return true
     }
 
+    private func setMode(_ m: FrameGenMode) {
+        engine.mode = m
+        defaults.set(m.rawValue, forKey: Key.mode)
+        log("mode: \(m.label)")
+        hud.say(m.label)
+    }
+
+    @objc private func cycleMode() { setMode(engine.mode.next) }
+    @objc private func selectPredict2x() { setMode(.predict2x) }
+    @objc private func selectPredict4x() { setMode(.predict4x) }
+    @objc private func selectInterpolate() { setMode(.interpolate) }
+
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
-    @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast generation \(engine.turbo ? "on" : "off")") }
+    @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast interpolation \(engine.turbo ? "on" : "off")") }
     @objc private func togglePacing() { engine.evenPacing.toggle(); defaults.set(engine.evenPacing, forKey: Key.even); hud.say("Even frame pacing \(engine.evenPacing ? "on" : "off")") }
     @objc private func toggleDisplay() {
         hud.visible.toggle(); defaults.set(hud.visible, forKey: Key.display)
@@ -283,7 +322,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         hud.say("Sound \(a.volume > 0 ? "on" : "off")")
     }
 
-    /// Times what really reaches the screen for 10 seconds, then shows and logs the result.
     @objc private func measure() {
         guard !measuring, window.isVisible else { return }
         measuring = true
@@ -333,16 +371,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let c = NSMenu(title: "Controls")
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
+        c.addItem(.separator())
+        item(c, "Predict 60 fps (Zero Lag)", #selector(selectPredict2x), "", bare: false, target: self)
+        item(c, "Predict 120 fps (Zero Lag)", #selector(selectPredict4x), "", bare: false, target: self)
+        item(c, "Interpolate 60 fps (Apple)", #selector(selectInterpolate), "", bare: false, target: self)
+        item(c, "Cycle Mode", #selector(cycleMode), "m", target: self)
+        c.addItem(.separator())
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
         add(c)
 
-        // Things nobody needs while playing: they exist for diagnosing problems and for experiments.
         let adv = NSMenu(title: "Advanced")
-        item(adv, "Fast Generation (keeps one CPU core busy)", #selector(toggleTurbo), "", bare: false, target: self)
-        item(adv, "Even Frame Pacing", #selector(togglePacing), "", bare: false, target: self)
+        item(adv, "Fast Interpolation (keeps one CPU core busy)", #selector(toggleTurbo), "", bare: false, target: self)
+        item(adv, "Even Frame Pacing (Interpolation mode)", #selector(togglePacing), "", bare: false, target: self)
         adv.addItem(.separator())
         item(adv, "Show Detailed Numbers", #selector(toggleDetail), "", bare: false, target: self)
         item(adv, "Measure What Reaches the Screen (10 s)", #selector(measure), "", bare: false, target: self)
@@ -377,6 +420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
+        case #selector(selectPredict2x): item.state = engine.mode == .predict2x ? .on : .off
+        case #selector(selectPredict4x): item.state = engine.mode == .predict4x ? .on : .off
+        case #selector(selectInterpolate): item.state = engine.mode == .interpolate ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off

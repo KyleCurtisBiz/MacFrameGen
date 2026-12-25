@@ -1,7 +1,11 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 
-/// A USB capture card (any UVC video device) as the frame source, plus its sound.
+/// A USB capture card (any UVC video device) as the frame source, plus its sound in an independent audio session.
+///
+/// Keeping audio in its own `AVCaptureSession` uncouples the video capture clock from the USB audio clock so
+/// CoreMedia does not buffer video frames to stay synced with audio drift.
 final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     struct Format {
         let format: AVCaptureDevice.Format
@@ -13,6 +17,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     let session = AVCaptureSession()
+    let audioSession = AVCaptureSession()
     private weak var engine: Engine?
     private(set) var audioOut: AVCaptureAudioPreviewOutput?
     private(set) var summary = ""
@@ -43,11 +48,8 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    /// Picks the card's mode: 60 fps first, then uncompressed (compressed modes add delay and lose quality),
+    /// Picks the card's mode: 60+ fps first, then uncompressed (compressed modes add delay and lose quality),
     /// then 1080p, then the "420v" pixel layout.
-    ///
-    /// "420v" is the layout the interpolator reads, so nothing is converted on the way in. On the card this was
-    /// developed with, "420v" and "yuvs" (4:2:2) measured the same hand-off time and delay over two minutes each.
     static func bestFormat(for device: AVCaptureDevice) -> Format? {
         func score(_ f: Format) -> Int {
             var s = (f.fps >= 59 ? 1000 : Int(f.fps)) + (f.compressed ? 0 : 100)
@@ -64,7 +66,9 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // MARK: Running
 
     func start(device: AVCaptureDevice, format f: Format, width: Int, height: Int, queue: DispatchQueue, engine: Engine) throws {
+        stop()
         self.engine = engine
+
         session.beginConfiguration()
         for i in session.inputs { session.removeInput(i) }
         for o in session.outputs { session.removeOutput(o) }
@@ -74,7 +78,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
         try device.lockForConfiguration()
         device.activeFormat = f.format
-        let use = min(f.fps, 60)
+        let use = min(f.fps, 120)
         if let r = f.format.videoSupportedFrameRateRanges.first(where: { $0.maxFrameRate >= use - 0.5 }) {
             let dur = use >= r.maxFrameRate - 0.5 ? r.minFrameDuration : CMTime(value: 1, timescale: CMTimeScale(use))
             device.activeVideoMinFrameDuration = dur; device.activeVideoMaxFrameDuration = dur
@@ -83,17 +87,28 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         summary = "\(device.localizedName): \(f.width)x\(f.height) at \(Int(f.fps.rounded())) fps, \(f.subtype) \(f.compressed ? "(COMPRESSED mode)" : "(uncompressed)")"
 
         let out = AVCaptureVideoDataOutput()
-        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
+        var settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        // Only ask CoreMedia to resize if processing dimensions differ from the card's native format.
+        if width != f.width || height != f.height {
+            settings[kCVPixelBufferWidthKey as String] = width
+            settings[kCVPixelBufferHeightKey as String] = height
+        }
+        out.videoSettings = settings
         out.alwaysDiscardsLateVideoFrames = true
         out.setSampleBufferDelegate(self, queue: queue)
         guard session.canAddOutput(out) else { session.commitConfiguration(); throw EngineError("cannot read video from \(device.localizedName)") }
         session.addOutput(out)
+        session.commitConfiguration()
+        session.startRunning()
 
-        // Sound: the card also appears as a separate audio input; play it straight through to the Mac's output.
-        // macOS does not always link the two, so fall back to matching by name or by USB vendor and product ID
-        // (seen on a real card: video ID ending "345f2131", audio model ID containing "345F:2131").
+        // Sound runs in its own session so USB audio clock drift never buffers or stalls video frames.
         audioOut = nil
+        audioSession.beginConfiguration()
+        for i in audioSession.inputs { audioSession.removeInput(i) }
+        for o in audioSession.outputs { audioSession.removeOutput(o) }
         let vid = device.uniqueID.lowercased()
         let usb = vid.count >= 8 ? String(vid.suffix(8)) : ""
         let audioDev = device.linkedDevices.first { $0.hasMediaType(.audio) }
@@ -103,16 +118,23 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     a.uniqueID.contains(device.localizedName) || a.localizedName.contains(device.localizedName)
                         || (usb.count == 8 && a.modelID.lowercased().replacingOccurrences(of: ":", with: "").contains(usb))
                 }
-        if let a = audioDev, let ai = try? AVCaptureDeviceInput(device: a), session.canAddInput(ai) {
-            session.addInput(ai)
+        if let a = audioDev, let ai = try? AVCaptureDeviceInput(device: a), audioSession.canAddInput(ai) {
+            audioSession.addInput(ai)
             let ap = AVCaptureAudioPreviewOutput(); ap.volume = 1
-            if session.canAddOutput(ap) { session.addOutput(ap); audioOut = ap; summary += "; sound from \(a.localizedName)" }
+            if audioSession.canAddOutput(ap) {
+                audioSession.addOutput(ap)
+                audioOut = ap
+                summary += "; sound from \(a.localizedName) (separate clock)"
+            }
         } else { summary += "; no sound device found for it" }
-        session.commitConfiguration()
-        session.startRunning()
+        audioSession.commitConfiguration()
+        if audioOut != nil { audioSession.startRunning() }
     }
 
-    func stop() { if session.isRunning { session.stopRunning() } }
+    func stop() {
+        if session.isRunning { session.stopRunning() }
+        if audioSession.isRunning { audioSession.stopRunning() }
+    }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
