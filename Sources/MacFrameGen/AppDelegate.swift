@@ -122,8 +122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let v = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
         v.wantsLayer = true; v.layer?.backgroundColor = NSColor.black.cgColor
-        display.layer.frame = v.bounds
-        v.layer?.addSublayer(display.layer)
+        // Dedicated bottom-most container view for CAMetalLayer so HUD and status messages always stay strictly above video.
+        let videoView = NSView(frame: v.bounds)
+        videoView.wantsLayer = true
+        videoView.layer?.backgroundColor = NSColor.black.cgColor
+        videoView.autoresizingMask = [.width, .height]
+        display.layer.frame = videoView.bounds
+        display.layer.zPosition = -1
+        videoView.layer?.addSublayer(display.layer)
+        v.addSubview(videoView)
 
         message.font = .systemFont(ofSize: 18, weight: .medium)
         message.textColor = .white; message.alignment = .center

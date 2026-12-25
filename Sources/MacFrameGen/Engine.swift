@@ -223,10 +223,10 @@ final class Engine {
         let cur: CVPixelBuffer
         if useGen && activeMode == .interpolate && ensureInterpolator(), let gBuf = generator.copy(nv12) {
             cur = gBuf
+            tagBT709(cur)
         } else {
             cur = nv12
         }
-        tagBT709(cur)
 
         let gap = prev == nil ? 0 : cap - prevCap
         if prev != nil, gap > 0.004, gap < 0.2 { interval = interval * 0.8 + gap * 0.2 }

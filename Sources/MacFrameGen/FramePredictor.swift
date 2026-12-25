@@ -25,6 +25,8 @@ final class FramePredictor {
     private let pPyr: MTLComputePipelineState
     private let pMed: MTLComputePipelineState
     private let pSmooth: MTLComputePipelineState
+    private let pFbMark: MTLComputePipelineState
+    private let pFbInpaint: MTLComputePipelineState
     private let pHud: MTLComputePipelineState
     private let pToMesh: MTLComputePipelineState
     private let pFill: MTLComputePipelineState
@@ -40,6 +42,8 @@ final class FramePredictor {
     private var pyrYcc0: [MTLTexture] = [], pyrYcc1: [MTLTexture] = []
     private var pyrCen0: [MTLTexture] = [], pyrCen1: [MTLTexture] = []
     private var fPyrRaw: [MTLTexture] = [], fPyrMed: [MTLTexture] = [], fPyrSmo: [MTLTexture] = []
+    private var fFwdRaw: [MTLTexture] = [], fFwdMed: [MTLTexture] = [], fFwdSmo: [MTLTexture] = []
+    private var fClean0: MTLTexture?, fClean1: MTLTexture?
     private var prevFlow: MTLTexture?
     private var meshField: MTLTexture?
     private var tgtA: MTLTexture?, tgtB: MTLTexture?, depthTex: MTLTexture?
@@ -67,6 +71,7 @@ final class FramePredictor {
         }
         guard let pPack = mkP("packNV12Half"), let pDown = mkP("downsample2x4"), let pCensus = mkP("censusTransform"),
               let pPyr = mkP("pyramidFlowLevel"), let pMed = mkP("vectorMedian3x3"), let pSmooth = mkP("smoothFlowLevel"),
+              let pFbMark = mkP("markOcclusionFB"), let pFbInpaint = mkP("inpaintOccludedFlow"),
               let pHud = mkP("updateHudMap"), let pToMesh = mkP("flowToMeshField"),
               let pFill = mkP("fillFlowHoles"), let pSmoothH = mkP("smoothHoleFlow"), let pSynth = mkP("finalSynthesize"),
               let pYuy2 = mkP("yuy2ToNV12"),
@@ -74,6 +79,7 @@ final class FramePredictor {
         else { return nil }
         self.pPack = pPack; self.pDown = pDown; self.pCensus = pCensus
         self.pPyr = pPyr; self.pMed = pMed; self.pSmooth = pSmooth
+        self.pFbMark = pFbMark; self.pFbInpaint = pFbInpaint
         self.pHud = pHud; self.pToMesh = pToMesh
         self.pFill = pFill; self.pSmoothH = pSmoothH; self.pSynth = pSynth; self.pYuy2ToNV12 = pYuy2
 
@@ -130,12 +136,15 @@ final class FramePredictor {
               let tb = mkTex(.rgba16Float, width, height),
               let dt = mkTex(.depth32Float, width, height, usage: [.renderTarget]),
               let h0 = mkTex(.r16Float, width, height),
-              let h1 = mkTex(.r16Float, width, height)
+              let h1 = mkTex(.r16Float, width, height),
+              let fc0 = mkTex(.rgba16Float, meshW, meshH),
+              let fc1 = mkTex(.rgba16Float, meshW, meshH)
         else { stop(); return false }
 
         yHalf = yh; prevFlow = pf; meshField = mf
         tgtA = ta; tgtB = tb; depthTex = dt
         hudTex0 = h0; hudTex1 = h1
+        fClean0 = fc0; fClean1 = fc1
 
         pyrYcc0 = dims.compactMap { mkTex(.rgba8Unorm, $0.0, $0.1) }
         pyrYcc1 = dims.compactMap { mkTex(.rgba8Unorm, $0.0, $0.1) }
@@ -144,9 +153,13 @@ final class FramePredictor {
         fPyrRaw = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
         fPyrMed = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
         fPyrSmo = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
+        fFwdRaw = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
+        fFwdMed = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
+        fFwdSmo = dims.compactMap { mkTex(.rgba16Float, $0.0, $0.1) }
         guard pyrYcc0.count == dims.count, pyrYcc1.count == dims.count,
               pyrCen0.count == dims.count, pyrCen1.count == dims.count,
-              fPyrRaw.count == dims.count, fPyrMed.count == dims.count, fPyrSmo.count == dims.count
+              fPyrRaw.count == dims.count, fPyrMed.count == dims.count, fPyrSmo.count == dims.count,
+              fFwdRaw.count == dims.count, fFwdMed.count == dims.count, fFwdSmo.count == dims.count
         else { stop(); return false }
 
         resetTemporalState()
@@ -156,8 +169,10 @@ final class FramePredictor {
     func stop() {
         pool = nil; yHalf = nil; prevFlow = nil; meshField = nil
         tgtA = nil; tgtB = nil; depthTex = nil; hudTex0 = nil; hudTex1 = nil
+        fClean0 = nil; fClean1 = nil
         pyrYcc0.removeAll(); pyrYcc1.removeAll(); pyrCen0.removeAll(); pyrCen1.removeAll()
         fPyrRaw.removeAll(); fPyrMed.removeAll(); fPyrSmo.removeAll()
+        fFwdRaw.removeAll(); fFwdMed.removeAll(); fFwdSmo.removeAll()
         dims.removeAll()
         hasPrevPyramid = false; hasTemporalFlow = false
         width = 0; height = 0
@@ -194,7 +209,7 @@ final class FramePredictor {
         let fmt = CVPixelBufferGetPixelFormatType(src)
         if fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 {
             if copyYUY2ToNV12GPU(src, dst: dst, isUYVY: fmt == kCVPixelFormatType_422YpCbCr8) {
-                tagBT709(dst)
+                propagateColorMatrix(from: src, to: dst)
                 return dst
             }
         }
@@ -206,8 +221,19 @@ final class FramePredictor {
             for y in 0..<h { memcpy(d + y * ds, s + y * ss, n) }
         }
         CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, [])
-        tagBT709(dst)
+        propagateColorMatrix(from: src, to: dst)
         return dst
+    }
+
+    /// Preserves BT.601 (e.g. open-ms2130 RGB->YCbCr) or BT.709 (consoles) color matrix attachments on copied/predicted frames.
+    private func propagateColorMatrix(from src: CVPixelBuffer, to dst: CVPixelBuffer) {
+        if let m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, nil) {
+            CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, m, .shouldPropagate)
+            CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        } else {
+            tagBT709(dst)
+        }
     }
 
     private func copyYUY2ToNV12GPU(_ src: CVPixelBuffer, dst: CVPixelBuffer, isUYVY: Bool) -> Bool {
@@ -253,8 +279,8 @@ final class FramePredictor {
         encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
         e.endEncoding()
 
-        if let blit = cb.makeBlitCommandEncoder() {
-            blit.copy(from: fPyrSmo[0], sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+        if let blit = cb.makeBlitCommandEncoder(), let fc1 = fClean1 {
+            blit.copy(from: fc1, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                       sourceSize: MTLSize(width: meshW, height: meshH, depth: 1),
                       to: pf, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
             blit.endEncoding()
@@ -271,7 +297,7 @@ final class FramePredictor {
         swap(&pyrYcc0, &pyrYcc1)
         swap(&pyrCen0, &pyrCen1)
         hasTemporalFlow = !isSceneCut
-        tagBT709(out)
+        propagateColorMatrix(from: B, to: out)
         return (out, hostNow() - t0)
     }
 
@@ -296,8 +322,8 @@ final class FramePredictor {
             var wp = WarpP(t: isSceneCut ? 0.0 : phases[0], tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
             encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
             e.endEncoding()
-            if let blit = cb.makeBlitCommandEncoder() {
-                blit.copy(from: fPyrSmo[0], sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+            if let blit = cb.makeBlitCommandEncoder(), let fc1 = fClean1 {
+                blit.copy(from: fc1, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                           sourceSize: MTLSize(width: meshW, height: meshH, depth: 1),
                           to: pf, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
                 blit.endEncoding()
@@ -311,7 +337,7 @@ final class FramePredictor {
                 swap(&pyrYcc0, &pyrYcc1)
                 swap(&pyrCen0, &pyrCen1)
                 hasTemporalFlow = !isSceneCut
-                tagBT709(out0)
+                propagateColorMatrix(from: B, to: out0)
                 produced += 1
                 onFrame(0, out0)
             } else {
@@ -335,7 +361,7 @@ final class FramePredictor {
             cb.waitUntilCompleted()
             _ = (ky, kc)
             if cb.error == nil {
-                tagBT709(out)
+                propagateColorMatrix(from: B, to: out)
                 produced += 1
                 onFrame(idx, out)
             }
@@ -412,12 +438,42 @@ final class FramePredictor {
             disp(e, pSmooth, dims[lvl].0, dims[lvl].1)
         }
 
-        e.setTexture(yA, index: 0); e.setTexture(yB, index: 1); e.setTexture(fPyrSmo[0], index: 2)
+        // 2) Fast Forward Flow F_{A->B} down to L1 (240x135 = 1/4 pixels of L0, ~0.5 ms GPU!)
+        //    Reuses already-built pyrYcc0/1 & pyrCen0/1 with zero extra pyramid cost!
+        for lvl in stride(from: dims.count - 1, through: 1, by: -1) {
+            var lp = LevelP(w: Int32(dims[lvl].0), h: Int32(dims[lvl].1), searchR: radii[lvl],
+                            hasPrev: lvl < dims.count - 1 ? 1 : 0, hasTemporal: 0,
+                            isFinest: 0, smoothW: smW[lvl])
+            e.setTexture(pyrYcc1[lvl], index: 0); e.setTexture(pyrYcc0[lvl], index: 1)
+            e.setTexture(pyrCen1[lvl], index: 2); e.setTexture(pyrCen0[lvl], index: 3)
+            e.setTexture(lvl < dims.count - 1 ? fFwdSmo[lvl + 1] : fFwdRaw[dims.count - 1], index: 4)
+            e.setTexture(pf, index: 5)
+            e.setTexture(fFwdRaw[lvl], index: 6)
+            e.setBytes(&lp, length: MemoryLayout<LevelP>.stride, index: 0)
+            disp(e, pPyr, dims[lvl].0, dims[lvl].1)
+
+            e.setTexture(fFwdRaw[lvl], index: 0); e.setTexture(fFwdMed[lvl], index: 1)
+            disp(e, pMed, dims[lvl].0, dims[lvl].1)
+
+            e.setTexture(fFwdMed[lvl], index: 0); e.setTexture(pyrYcc0[lvl], index: 1); e.setTexture(fFwdSmo[lvl], index: 2)
+            disp(e, pSmooth, dims[lvl].0, dims[lvl].1)
+        }
+
+        // 3) Forward-Backward Consistency Check + Occluded-Flow Inpainting at 480x270 (~0.1 ms GPU!)
+        //    Replaces garbage flow on newly-uncovered regions (behind passing cars / screen edges) with
+        //    color-matched consistent neighbors BEFORE mesh rasterization!
+        guard let fc0 = fClean0, let fc1 = fClean1 else { return }
+        e.setTexture(fPyrSmo[0], index: 0); e.setTexture(fFwdSmo[1], index: 1); e.setTexture(fc0, index: 2)
+        disp(e, pFbMark, meshW, meshH)
+        e.setTexture(fc0, index: 0); e.setTexture(pyrYcc1[0], index: 1); e.setTexture(fc1, index: 2)
+        disp(e, pFbInpaint, meshW, meshH)
+
+        e.setTexture(yA, index: 0); e.setTexture(yB, index: 1); e.setTexture(fc1, index: 2)
         e.setTexture(hIn, index: 3); e.setTexture(hOut, index: 4)
         e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0)
         disp(e, pHud, width, height)
 
-        e.setTexture(fPyrSmo[0], index: 0); e.setTexture(yA, index: 1); e.setTexture(yB, index: 2)
+        e.setTexture(fc1, index: 0); e.setTexture(yA, index: 1); e.setTexture(yB, index: 2)
         e.setTexture(hOut, index: 3); e.setTexture(mf, index: 4)
         e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0)
         disp(e, pToMesh, meshW, meshH)
@@ -741,6 +797,70 @@ final class FramePredictor {
         flowOut.write(float4(acc / max(wSum, 1e-5), c.z, 0.0), gid);
     }
 
+    // Forward-Backward consistency check at 480x270: stores fbErr (in mesh pixels) in .w channel!
+    kernel void markOcclusionFB(texture2d<float, access::read> bwdFlow [[texture(0)]],
+                                texture2d<float, access::sample> fwdFlowHalf [[texture(1)]],
+                                texture2d<float, access::write> outFlow [[texture(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+        uint w = bwdFlow.get_width(), h = bwdFlow.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+        constexpr sampler sLin(filter::linear, address::clamp_to_edge);
+        float4 b = bwdFlow.read(gid);
+        float2 posA = float2(gid) + 0.5 + b.xy;
+        float2 uvA = posA / float2(w, h);
+        bool oob = (uvA.x < 0.004 || uvA.x > 0.996 || uvA.y < 0.004 || uvA.y > 0.996);
+        float2 fwdScale = float2(float(w) / float(max(1u, fwdFlowHalf.get_width())),
+                                 float(h) / float(max(1u, fwdFlowHalf.get_height())));
+        float2 f = fwdFlowHalf.sample(sLin, clamp(uvA, float2(0.0), float2(1.0))).xy * fwdScale;
+        float fbErr = oob ? 20.0 : length(b.xy + f);
+        outFlow.write(float4(b.x, b.y, b.z, fbErr), gid);
+    }
+
+    // Color-guided occluded-flow inpainting at 480x270: replaces garbage flow on newly-uncovered / OOB pixels
+    // with consistent (fbErr <= 1.8 mesh-px) neighbors matching the same surface color!
+    kernel void inpaintOccludedFlow(texture2d<float, access::read> flowIn [[texture(0)]],
+                                    texture2d<float, access::read> yccB [[texture(1)]],
+                                    texture2d<float, access::write> flowOut [[texture(2)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+        uint w = flowIn.get_width(), h = flowIn.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+        float4 cur = flowIn.read(gid);
+        // Consistent flow (<= 1.8 mesh-px = ~7 full-res px, plus small slack for fast objects): leave untouched!
+        float thresh = 1.8 + 0.08 * length(cur.xy);
+        if (cur.w <= thresh) {
+            flowOut.write(cur, gid);
+            return;
+        }
+        float3 colC = yccB.read(gid).rgb;
+        const int2 dirs[8] = { int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1) };
+        const int radii[5] = { 2, 5, 10, 18, 28 };
+        float2 acc = float2(0.0);
+        float wAcc = 0.0;
+        for (int d = 0; d < 8; d++) {
+            for (int r = 0; r < 5; r++) {
+                int2 q = int2(gid) + dirs[d] * radii[r];
+                if (q.x < 0 || q.x >= int(w) || q.y < 0 || q.y >= int(h)) break;
+                float4 n = flowIn.read(uint2(q));
+                float nThresh = 1.8 + 0.08 * length(n.xy);
+                if (n.w <= nThresh) {
+                    float3 dc = (yccB.read(uint2(q)).rgb - colC) * float3(10.0, 16.0, 16.0);
+                    float wt = exp(-dot(dc, dc) - 0.08 * float(radii[r]) - 0.5 * n.w);
+                    acc += wt * n.xy;
+                    wAcc += wt;
+                    break;
+                }
+            }
+        }
+        if (wAcc > 1e-4) {
+            // Soft blend if close to threshold, full replacement when clearly occluded
+            float alpha = clamp((cur.w - thresh) / 2.5, 0.0, 1.0);
+            float2 outV = mix(cur.xy, acc / wAcc, alpha);
+            flowOut.write(float4(outV.x, outV.y, cur.z, cur.w), gid);
+        } else {
+            flowOut.write(cur, gid);
+        }
+    }
+
     kernel void updateHudMap(texture2d<float, access::read> yA [[texture(0)]],
                              texture2d<float, access::read> yB [[texture(1)]],
                              texture2d<float, access::sample> flowFine [[texture(2)]],
@@ -841,8 +961,8 @@ final class FramePredictor {
         else if (isHudInterior) zPrior = 9300.0;
         else if (isStatic) zPrior = 6000.0;
         else {
-            float rel = exp(-0.07 * bestErr - fl.z * 2.5);
-            zPrior = clamp(100.0 + min(sp, 120.0) * 15.0 * (0.35 + 0.65 * rel) - 1.5 * min(bestErr, 25.0), 10.0, 8500.0);
+            float rel = exp(-0.07 * bestErr - fl.z * 2.5 - 0.12 * min(fl.w, 12.0));
+            zPrior = clamp(100.0 + min(sp, 120.0) * 15.0 * (0.35 + 0.65 * rel) - 1.5 * min(bestErr, 25.0) - 8.0 * min(fl.w, 8.0), 10.0, 8500.0);
         }
         meshField.write(float4(v.x, v.y, zPrior, bestErr), gid);
     }

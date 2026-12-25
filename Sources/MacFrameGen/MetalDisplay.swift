@@ -90,11 +90,17 @@ final class MetalDisplay {
 
             let wantScale = upscale && outW > srcW && outH > srcH && MTLFXSpatialScalerDescriptor.supportsDevice(dev)
             var usedScale = false
+            // Auto-detect BT.601 (e.g. open-ms2130 RGB->YCbCr) vs BT.709 (consoles) per frame!
+            var isBT601: Int32 = 0
+            if let mat = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
+                if CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4) { isBT601 = 1 }
+            }
 
             if wantScale, let sc = ensureScaler(inW: srcW, inH: srcH, outW: outW, outH: outH), let mid = midTex {
                 if let enc = cb.makeComputeCommandEncoder() {
                     enc.setComputePipelineState(pNV12ToRGB)
                     enc.setTexture(yT, index: 0); enc.setTexture(cT, index: 1); enc.setTexture(mid, index: 2)
+                    enc.setBytes(&isBT601, length: 4, index: 0)
                     dispatch(enc, pNV12ToRGB, srcW, srcH)
                     enc.endEncoding()
                 }
@@ -120,6 +126,7 @@ final class MetalDisplay {
                 if let enc = cb.makeComputeCommandEncoder() {
                     enc.setComputePipelineState(pNV12Scaled)
                     enc.setTexture(yT, index: 0); enc.setTexture(cT, index: 1); enc.setTexture(dstTex, index: 2)
+                    enc.setBytes(&isBT601, length: 4, index: 0)
                     dispatch(enc, pNV12Scaled, outW, outH)
                     enc.endEncoding()
                 }
@@ -190,10 +197,11 @@ final class MetalDisplay {
     #include <metal_stdlib>
     using namespace metal;
 
-    // BT.709 video range (16-235 / 16-240) NV12 -> BGRA at 1:1 resolution
+    // Video-range NV12 -> BGRA at 1:1 resolution (supports both BT.709 consoles and BT.601 open-ms2130!)
     kernel void nv12ToRGB(texture2d<float, access::read> yT [[texture(0)]],
                           texture2d<float, access::sample> cT [[texture(1)]],
                           texture2d<float, access::write> o [[texture(2)]],
+                          constant int &isBT601 [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
         uint ow = o.get_width(), oh = o.get_height();
         if (gid.x >= ow || gid.y >= oh) return;
@@ -201,14 +209,17 @@ final class MetalDisplay {
         float y = (yT.read(gid).r - 16.0 / 255.0) * (255.0 / 219.0);
         float2 uv = (float2(gid) + 0.5) / float2(ow, oh);
         float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
-        float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
+        float3 rgb = (isBT601 != 0)
+            ? float3(y + 1.4020 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.7720 * c.x)
+            : float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
         o.write(float4(saturate(rgb), 1.0), gid);
     }
 
-    // BT.709 video range NV12 -> BGRA with hardware bilinear scaling directly into drawable
+    // Video-range NV12 -> BGRA with hardware bilinear scaling directly into drawable (BT.709 or BT.601)
     kernel void nv12ToRGBScaled(texture2d<float, access::sample> yT [[texture(0)]],
                                 texture2d<float, access::sample> cT [[texture(1)]],
                                 texture2d<float, access::write> o [[texture(2)]],
+                                constant int &isBT601 [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]]) {
         uint ow = o.get_width(), oh = o.get_height();
         if (gid.x >= ow || gid.y >= oh) return;
@@ -216,7 +227,9 @@ final class MetalDisplay {
         float2 uv = (float2(gid) + 0.5) / float2(ow, oh);
         float y = (yT.sample(s, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
         float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
-        float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
+        float3 rgb = (isBT601 != 0)
+            ? float3(y + 1.4020 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.7720 * c.x)
+            : float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
         o.write(float4(saturate(rgb), 1.0), gid);
     }
     """
