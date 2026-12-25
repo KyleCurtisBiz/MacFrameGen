@@ -38,9 +38,12 @@ final class MS213xTuner {
             if let prev, isOpen {
                 _ = self.openFwConfig(dev, isS: isS, maxLen: maxLen, key: 1, set: true, val: UInt8(prev))
             } else if wasStock, !isOpen {
-                // Safe double-buffer restore order (end first, then start)
+                // Safe double-buffer restore order (end first, then start) + restore post-proc
                 _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF589, val: 0x1F)
                 _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF596, val: 0x10)
+                _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6B0, val: 0x01)
+                _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6BE, val: 0x00)
+                _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6BF, val: 0x00)
             }
             return nil
         }
@@ -58,38 +61,23 @@ final class MS213xTuner {
                 return "MS213x tuner: open-ms2130 detected (could not toggle FRC mode via HID)"
             }
 
-            // Stock MS2130 / MS2131 / MS2130S runtime tuning (identical register sequence to llmon)
-            // 1. Force single-buffer SDRAM (saves ~1 full frame / ~17 ms at 60 Hz)
+            // Stock MS2130 / MS2131 / MS2130S runtime tuning:
+            // 1. Force single-buffer SDRAM (saves ~1 full frame / ~17 ms at 60 Hz while keeping 60.0 Hz USB pacing).
+            //    Note: do NOT shrink output Htot/Vtot (0xF622/0xF624) on macOS — raising the USB frame rate above
+            //    the negotiated 60 Hz overflows CoreMediaIO's UVC ring buffer and adds +35 ms of host buffering!
             guard self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF596, val: 0x00),
                   self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF589, val: 0x0F)
             else {
                 return "MS213x tuner: found stock card but HID register write failed"
             }
 
-            // 2. Trim unused front porch while preserving full back porch
-            var timingNote = ""
-            if let hdeEnd = self.readU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF630),
-               let vdeEnd = self.readU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF634),
-               let curHtot = self.readU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF622),
-               let curVtot = self.readU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF624),
-               hdeEnd >= 640, hdeEnd <= 4096, vdeEnd >= 480, vdeEnd <= 2160 {
-                let newHtot = hdeEnd &+ 16
-                let newVtot = vdeEnd &+ 4
-                if newHtot < curHtot, newVtot < curVtot {
-                    _ = self.writeU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF622, val: newHtot)
-                    _ = self.writeU16LE(dev, isS: isS, maxLen: maxLen, addr: 0xF624, val: newVtot)
-                    _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF620, val: 0x01)
-                    timingNote = ", trimmed blanking \(newHtot)x\(newVtot)"
-                }
-            }
-
-            // 3. Disable artificial sharpening & luma/chroma range-lift
+            // 2. Disable artificial sharpening & luma/chroma range-lift
             _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6B0, val: 0x00)
             _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6BE, val: 0x11)
             _ = self.writeReg(dev, isS: isS, maxLen: maxLen, addr: 0xF6BF, val: 0x11)
 
             self.lock.lock(); self.tunedStock = true; self.lock.unlock()
-            return "MS213x tuner: stock card tuned for low latency (single-buffer SDRAM -17 ms, bypassed post-proc\(timingNote))"
+            return "MS213x tuner: stock card tuned for low latency (single-buffer SDRAM -17 ms, bypassed post-proc)"
         }
     }
 

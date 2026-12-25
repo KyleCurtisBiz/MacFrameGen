@@ -100,15 +100,11 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if nativeSize && f.subtype == "2vuy" { return kCVPixelFormatType_422YpCbCr8 }
             return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         }()
-        var settings: [String: Any] = [
+        out.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: pixFmt,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
         ]
-        if !nativeSize {
-            settings[kCVPixelBufferWidthKey as String] = width
-            settings[kCVPixelBufferHeightKey as String] = height
-        }
-        out.videoSettings = settings
         out.alwaysDiscardsLateVideoFrames = true
         out.setSampleBufferDelegate(self, queue: queue)
         guard session.canAddOutput(out) else { session.commitConfiguration(); throw EngineError("cannot read video from \(device.localizedName)") }
