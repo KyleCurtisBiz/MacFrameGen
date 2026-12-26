@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         defaults.register(defaults: [
             Key.gen: true,
-            Key.mode: FrameGenMode.predict2x.rawValue,
+            Key.mode: FrameGenMode.metalInterp2x.rawValue,
             Key.upscale: true,
             Key.tuneCard: true,
             Key.turbo: true,
@@ -58,7 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Key.detail: false,
         ])
         engine = Engine(display: display, predictor: pred)
-        engine.genOn = defaults.bool(forKey: Key.gen)
+        let isSelfTest = options.has("--selftest")
+        engine.genOn = isSelfTest ? true : defaults.bool(forKey: Key.gen)
         if let mStr = options.value("--mode"), let m = FrameGenMode(rawValue: mStr) {
             engine.mode = m
         } else if let saved = defaults.string(forKey: Key.mode), let m = FrameGenMode(rawValue: saved) {
@@ -78,11 +79,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let used = MainActor.assumeIsolated { self?.handleKey(key, mods) ?? false }
             return used ? nil : e
         }
+        statsTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(statsTick), userInfo: nil, repeats: true)
+        if isSelfTest {
+            window.orderBack(nil)
+            runSelfTest()
+            return
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        statsTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(statsTick), userInfo: nil, repeats: true)
-
-        if options.has("--selftest") { runSelfTest(); return }
 
         layoutTimer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(updateOutputSize), userInfo: nil, repeats: true)
         let nc = NotificationCenter.default
@@ -326,6 +330,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func cycleMode() { setMode(engine.mode.next) }
+    @objc private func selectMetalInterp2x() { setMode(.metalInterp2x) }
+    @objc private func selectMetalInterp4x() { setMode(.metalInterp4x) }
     @objc private func selectPredict2x() { setMode(.predict2x) }
     @objc private func selectPredict4x() { setMode(.predict4x) }
     @objc private func selectInterpolate() { setMode(.interpolate) }
@@ -402,6 +408,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let c = NSMenu(title: "Controls")
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
         c.addItem(.separator())
+        item(c, "Smooth 60 fps (Metal Interp)", #selector(selectMetalInterp2x), "", bare: false, target: self)
+        item(c, "Smooth 120 fps (Metal Interp)", #selector(selectMetalInterp4x), "", bare: false, target: self)
         item(c, "Predict 60 fps (Zero Lag)", #selector(selectPredict2x), "", bare: false, target: self)
         item(c, "Predict 120 fps (Zero Lag)", #selector(selectPredict4x), "", bare: false, target: self)
         item(c, "Interpolate 60 fps (Apple)", #selector(selectInterpolate), "", bare: false, target: self)
@@ -451,6 +459,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
+        case #selector(selectMetalInterp2x): item.state = engine.mode == .metalInterp2x ? .on : .off
+        case #selector(selectMetalInterp4x): item.state = engine.mode == .metalInterp4x ? .on : .off
         case #selector(selectPredict2x): item.state = engine.mode == .predict2x ? .on : .off
         case #selector(selectPredict4x): item.state = engine.mode == .predict4x ? .on : .off
         case #selector(selectInterpolate): item.state = engine.mode == .interpolate ? .on : .off

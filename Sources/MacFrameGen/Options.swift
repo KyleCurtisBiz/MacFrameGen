@@ -8,7 +8,8 @@ struct Options {
       --list-devices          print the capture devices and their video modes, then quit
       --device <text>         use the first capture device whose name contains <text>
       --include-built-in      also offer the Mac's own camera (to try the app without a capture card)
-      --mode <mode>           frame generation mode: predict (default, 60 fps zero-lag),
+      --mode <mode>           frame generation mode: metal60 (default, 60 fps smooth Metal interp),
+                              metal120 (120 fps smooth Metal interp), predict (60 fps zero-lag),
                               predict120 (120 fps zero-lag), or interp (Apple VideoToolbox)
       --selftest              run the pipeline on a synthetic 30 fps picture for 6 s, print timings, quit
       --selftest-file <path>  use real footage for the self-test (a 60 fps recording of a 30 fps game)

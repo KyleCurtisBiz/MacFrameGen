@@ -5,15 +5,21 @@ import Foundation
 import ScreenCaptureKit
 
 enum FrameGenMode: String, CaseIterable {
-    /// Zero-hold-back Pure-Metal frame prediction (30 -> 60 fps, ~1.5 ms real-frame app delay).
+    /// Pure-Metal bidirectional interpolation (30 -> 60 fps, ~19 ms app delay, zero overshoot/rubber-banding).
+    case metalInterp2x = "metal60"
+    /// Pure-Metal bidirectional 120 Hz interpolation (30 -> 120 or 60 -> 120 fps, zero overshoot/rubber-banding).
+    case metalInterp4x = "metal120"
+    /// Zero-hold-back Pure-Metal frame prediction (30 -> 60 fps, ~0.8 ms real-frame app delay).
     case predict2x = "predict"
     /// Zero-hold-back Pure-Metal 120 Hz prediction (30 -> 120 fps or 60 -> 120 fps, ~1.5 ms real-frame app delay).
     case predict4x = "predict120"
-    /// Apple VideoToolbox frame interpolation (30 -> 60 fps, holds real frame ~17 ms + generation time).
+    /// Apple VideoToolbox frame interpolation (30 -> 60 fps, holds real frame ~27-30 ms).
     case interpolate = "interp"
 
     var label: String {
         switch self {
+        case .metalInterp2x: return "Smooth 60 fps (Metal Interp)"
+        case .metalInterp4x: return "Smooth 120 fps (Metal Interp)"
         case .predict2x: return "Predict 60 fps (Zero Lag)"
         case .predict4x: return "Predict 120 fps (Zero Lag)"
         case .interpolate: return "Interpolate 60 fps (Apple)"
@@ -21,6 +27,8 @@ enum FrameGenMode: String, CaseIterable {
     }
     var shortTag: String {
         switch self {
+        case .metalInterp2x: return "metal60"
+        case .metalInterp4x: return "metal120"
         case .predict2x: return "pred2x"
         case .predict4x: return "pred4x"
         case .interpolate: return "interp"
@@ -28,9 +36,11 @@ enum FrameGenMode: String, CaseIterable {
     }
     var next: FrameGenMode {
         switch self {
+        case .metalInterp2x: return .metalInterp4x
+        case .metalInterp4x: return .predict2x
         case .predict2x: return .predict4x
         case .predict4x: return .interpolate
-        case .interpolate: return .predict2x
+        case .interpolate: return .metalInterp2x
         }
     }
 }
@@ -293,7 +303,107 @@ final class Engine {
             return
         }
 
-        // PATH B: ZERO-HOLD-BACK PURE-METAL PREDICTION (2x 60 fps or 4x 120 fps)!
+        // PATH B1: PURE-METAL BIDIRECTIONAL INTERPOLATION (60 fps or 120 fps, zero overshoot / zero ADS rubber-band!)
+        // Interpolates strictly BETWEEN real Frame A and real Frame B (~2.1 ms GPU -> ~19 ms app delay at 60 fps).
+        if activeMode == .metalInterp2x || activeMode == .metalInterp4x {
+            let epoch = bumpEpoch()
+            let p = prev
+            prev = cur; prevArrive = now; prevCap = cap
+
+            if gap >= 0.12 {
+                predictor.resetTemporalState()
+                predictorWarm = false
+                showQ.async {
+                    guard epoch == self.currentEpoch() else { return }
+                    self.show(cur, capturedAt: cap, kind: "R")
+                }
+                return
+            }
+            if !predictorWarm {
+                predictor.resetTemporalState()
+                predictorWarm = true
+            }
+            let isCut = diff > 42.0
+            let stepInt = min(max(interval, 1.0 / 120.0), 1.0 / 15.0)
+            guard let p, !isCut, !isRepeat else {
+                showQ.async {
+                    guard epoch == self.currentEpoch() else { return }
+                    self.show(cur, capturedAt: cap, kind: "R")
+                }
+                return
+            }
+
+            if activeMode == .metalInterp2x {
+                guard gap > 0.022 else {
+                    showQ.async {
+                        guard epoch == self.currentEpoch() else { return }
+                        self.show(cur, capturedAt: cap, kind: "R")
+                    }
+                    return
+                }
+                let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false)
+                lock.lock(); genMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 } else { nGen += 1 }; lock.unlock()
+                if let mid = r.frame {
+                    let tMid = max(hostNow(), now + 0.0035)
+                    showAt(mid, tMid, capturedAt: nil, kind: "G", epoch: epoch)
+                    showAt(cur, tMid + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
+                } else {
+                    showQ.async {
+                        guard epoch == self.currentEpoch() else { return }
+                        self.show(cur, capturedAt: cap, kind: "R")
+                    }
+                }
+            } else {
+                if gap >= 0.022 {
+                    let alphas: [Float] = [0.25, 0.50, 0.75]
+                    var tBase = 0.0
+                    let res = predictor.interpolateMulti(previous: p, current: cur, alphas: alphas, isSceneCut: false) { idx, mid in
+                        if idx == 0 {
+                            tBase = max(hostNow(), now + 0.0035)
+                            self.showAt(mid, tBase, capturedAt: nil, kind: "G", epoch: epoch)
+                        } else {
+                            let want = tBase + stepInt * Double(idx) * 0.25
+                            if hostNow() > want + 0.001 { self.lock.lock(); self.nLateGen += 1; self.lock.unlock() }
+                            self.showAt(mid, want, capturedAt: nil, kind: "G", epoch: epoch)
+                        }
+                    }
+                    lock.lock()
+                    genMs.append(res.seconds * 1000)
+                    nGen += res.count
+                    if res.count < alphas.count { nFail += (alphas.count - res.count) }
+                    lock.unlock()
+                    if res.count > 0 {
+                        showAt(cur, tBase + stepInt * 0.75, capturedAt: cap, kind: "R", epoch: epoch)
+                    } else {
+                        showQ.async {
+                            guard epoch == self.currentEpoch() else { return }
+                            self.show(cur, capturedAt: cap, kind: "R")
+                        }
+                    }
+                } else if gap >= 0.011 {
+                    let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false)
+                    lock.lock(); genMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 } else { nGen += 1 }; lock.unlock()
+                    if let mid = r.frame {
+                        let tMid = max(hostNow(), now + 0.0035)
+                        showAt(mid, tMid, capturedAt: nil, kind: "G", epoch: epoch)
+                        showAt(cur, tMid + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
+                    } else {
+                        showQ.async {
+                            guard epoch == self.currentEpoch() else { return }
+                            self.show(cur, capturedAt: cap, kind: "R")
+                        }
+                    }
+                } else {
+                    showQ.async {
+                        guard epoch == self.currentEpoch() else { return }
+                        self.show(cur, capturedAt: cap, kind: "R")
+                    }
+                }
+            }
+            return
+        }
+
+        // PATH B2: ZERO-HOLD-BACK PURE-METAL PREDICTION (2x 60 fps or 4x 120 fps)!
         if activeMode == .predict2x || activeMode == .predict4x {
             // 1. Cancel any stale predicted frames from the previous real frame, then present `cur` IMMEDIATELY
             //    with exclusive GPU priority so optical flow never contends with the real frame's MetalFX render!
@@ -424,6 +534,7 @@ final class Engine {
         if d <= 0.0005 {
             showQ.async {
                 if let ep = epoch, ep != self.currentEpoch() { return }
+                if kind != "R", epoch != nil, hostNow() > when + 0.006 { return }
                 self.show(buf, capturedAt: capturedAt, due: when, kind: kind)
             }
             return
@@ -433,6 +544,7 @@ final class Engine {
         t.setEventHandler {
             t.cancel()
             if let ep = epoch, ep != self.currentEpoch() { return }
+            if kind != "R", epoch != nil, hostNow() > when + 0.006 { return }
             self.show(buf, capturedAt: capturedAt, due: when, kind: kind)
         }
         t.resume()
@@ -497,7 +609,13 @@ final class Engine {
         let dispStr = upMs.isEmpty
             ? (upscaleOn ? "metalFX idle" : "direct idle")
             : String(format: "%@ %.1f ms", upscaleOn ? "metalFX" : "direct", med(upMs))
-        let pacingStr = m == .interpolate ? (evenPacing ? "even" : "immediate") : "zero-hold"
+        let pacingStr: String = {
+            switch m {
+            case .metalInterp2x, .metalInterp4x: return "metal-interp"
+            case .predict2x, .predict4x: return "zero-hold"
+            case .interpolate: return evenPacing ? "even" : "immediate"
+            }
+        }()
         let dropStr = nDropDraw > 0 ? "  dropDraw \(nDropDraw)" : ""
         let s = String(format: "%dx%d  [%@]  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.1f ms  %@  delay %.1f ms  %@  FG %@  %@%@",
                        width, height, gOn ? m.shortTag : "off", nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "",
