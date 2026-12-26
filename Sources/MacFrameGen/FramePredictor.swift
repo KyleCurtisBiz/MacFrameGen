@@ -142,9 +142,9 @@ final class FramePredictor {
         guard let yh = mkTex(.rgba8Unorm, width / 2, height / 2),
               let pf = mkTex(.rgba16Float, meshW, meshH),
               let mf = mkTex(.rgba16Float, meshW, meshH),
-              let ta = mkTex(.rgba16Float, width, height, usage: [.renderTarget, .shaderRead, .shaderWrite]),
-              let tb = mkTex(.rgba16Float, width, height),
-              let dt = mkTex(.depth32Float, width, height, usage: [.renderTarget]),
+              let ta = mkTex(.rgba16Float, width / 2, height / 2, usage: [.renderTarget, .shaderRead, .shaderWrite]),
+              let tb = mkTex(.rgba16Float, width / 2, height / 2),
+              let dt = mkTex(.depth32Float, width / 2, height / 2, usage: [.renderTarget]),
               let h0 = mkTex(.r16Float, width, height),
               let h1 = mkTex(.r16Float, width, height),
               let fc0 = mkTex(.rgba16Float, meshW, meshH),
@@ -437,9 +437,37 @@ final class FramePredictor {
         return (produced, hostNow() - t0)
     }
 
+    /// Encodes packed YUY2 (`yuvs`/`2vuy`) -> NV12 directly into an existing compute encoder so
+    /// capture conversion runs inside the same GPU command buffer as optical flow with zero sync bubble.
+    private func encodeYUY2ToNV12(_ e: MTLComputeCommandEncoder, raw src: CVPixelBuffer,
+                                  dstY: MTLTexture, dstC: MTLTexture) -> CVMetalTexture? {
+        guard let cache = texCache else { return nil }
+        let fmt = CVPixelBufferGetPixelFormatType(src)
+        guard fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 else { return nil }
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        guard w == width, h == height, w >= 2 else { return nil }
+        var srcCV: CVMetalTexture?
+        var sTex: MTLTexture?
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, src, nil, .rgba8Unorm, w / 2, h, 0, &srcCV)
+        if let srcCV { sTex = CVMetalTextureGetTexture(srcCV) }
+        if sTex == nil, let surf = CVPixelBufferGetIOSurface(src)?.takeUnretainedValue() {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w / 2, height: h, mipmapped: false)
+            td.usage = .shaderRead; td.storageMode = .shared
+            sTex = dev.makeTexture(descriptor: td, iosurface: surf, plane: 0)
+        }
+        guard let sTex else { return nil }
+        var uyvyFlag: Int32 = (fmt == kCVPixelFormatType_422YpCbCr8) ? 1 : 0
+        e.setTexture(sTex, index: 0); e.setTexture(dstY, index: 1); e.setTexture(dstC, index: 2)
+        e.setBytes(&uyvyFlag, length: 4, index: 0)
+        disp(e, pYuy2ToNV12, w / 2, h)
+        return srcCV
+    }
+
     /// Pure-Metal bidirectional interpolation (60 fps: `alpha = 0.5`) strictly BETWEEN real frames `A` and `B`.
-    /// Zero overshoot / zero ADS rubber-banding because both endpoints are known; runs in ~2.1 ms on Apple Silicon GPU.
-    func interpolateSingle(previous A: CVPixelBuffer, current B: CVPixelBuffer, alpha: Float = 0.5, isSceneCut: Bool = false) -> (frame: CVPixelBuffer?, seconds: Double) {
+    /// When `rawYUY2Current` is provided, converts packed YUY2 -> NV12 into `B` inside the SAME command buffer
+    /// (eliminating the separate GPU sync bubble on every live capture frame).
+    func interpolateSingle(previous A: CVPixelBuffer, current B: CVPixelBuffer, alpha: Float = 0.5,
+                           isSceneCut: Bool = false, rawYUY2Current: CVPixelBuffer? = nil) -> (frame: CVPixelBuffer?, seconds: Double) {
         let t0 = hostNow()
         guard let out = newBuffer(),
               let (yA, k1) = makeTex(A, 0, .r8Unorm), let (cA, k2) = makeTex(A, 1, .rg8Unorm),
@@ -455,6 +483,11 @@ final class FramePredictor {
         var wp = WarpP(t: tBack, tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
 
         guard let e = cb.makeComputeCommandEncoder() else { return (nil, hostNow() - t0) }
+        var kRaw: CVMetalTexture?
+        if let rawB = rawYUY2Current {
+            kRaw = encodeYUY2ToNV12(e, raw: rawB, dstY: yB, dstC: cB)
+            propagateColorMatrix(from: rawB, to: B)
+        }
         if lastPrevId != ObjectIdentifier(A) { hasPrevPyramid = false; hasTemporalFlow = false }
         encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
         e.endEncoding()
@@ -471,7 +504,7 @@ final class FramePredictor {
 
         cb.commit()
         cb.waitUntilCompleted()
-        _ = (k1, k2, k3, k4, k5, k6)
+        _ = (k1, k2, k3, k4, k5, k6, kRaw)
 
         if cb.error != nil { return (nil, hostNow() - t0) }
         swap(&hudTex0, &hudTex1)
@@ -486,8 +519,9 @@ final class FramePredictor {
     }
 
     /// Multi-phase Pure-Metal bidirectional interpolation (120 fps: `alphas = [0.25, 0.50, 0.75]`).
-    /// Computes optical flow ONCE and emits each intermediate frame as soon as it finishes (~2.1 ms first frame, ~3.5 ms total).
-    func interpolateMulti(previous A: CVPixelBuffer, current B: CVPixelBuffer, alphas: [Float], isSceneCut: Bool = false,
+    /// Computes optical flow ONCE and emits each intermediate frame as soon as it finishes (~1.5 ms first frame, ~2.5 ms total).
+    func interpolateMulti(previous A: CVPixelBuffer, current B: CVPixelBuffer, alphas: [Float],
+                          isSceneCut: Bool = false, rawYUY2Current: CVPixelBuffer? = nil,
                           onFrame: (Int, CVPixelBuffer) -> Void) -> (count: Int, seconds: Double) {
         let t0 = hostNow()
         guard !alphas.isEmpty,
@@ -503,6 +537,11 @@ final class FramePredictor {
            let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() {
             let tBack0: Float = isSceneCut ? 0.0 : -(1.0 - min(max(alphas[0], 0.01), 0.99))
             var wp = WarpP(t: tBack0, tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
+            var kRaw: CVMetalTexture?
+            if let rawB = rawYUY2Current {
+                kRaw = encodeYUY2ToNV12(e, raw: rawB, dstY: yB, dstC: cB)
+                propagateColorMatrix(from: rawB, to: B)
+            }
             if lastPrevId != ObjectIdentifier(A) { hasPrevPyramid = false; hasTemporalFlow = false }
             encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
             e.endEncoding()
@@ -516,7 +555,7 @@ final class FramePredictor {
             encodeMeshAndInterp(cb, yA: yA, cA: cA, yB: yB, cB: cB, hud: h1, mf: mf, fc: fc1, ta: ta, tb: tb, dt: dt, oY: oY0, oC: oC0, wp: &wp)
             cb.commit()
             cb.waitUntilCompleted()
-            _ = (ko1, ko2)
+            _ = (ko1, ko2, kRaw)
             if cb.error == nil {
                 swap(&hudTex0, &hudTex1)
                 swap(&pyrYcc0, &pyrYcc1)
@@ -704,16 +743,17 @@ final class FramePredictor {
         }
 
         if let e2 = cb.makeComputeCommandEncoder() {
-            var s1: Int32 = 1, s2: Int32 = 3, s3: Int32 = 8
+            let fw = ta.width, fh = ta.height
+            var s1: Int32 = 1, s2: Int32 = 2, s3: Int32 = 5
             e2.setTexture(ta, index: 0); e2.setTexture(tb, index: 1)
             e2.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0); e2.setBytes(&s1, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(tb, index: 0); e2.setTexture(ta, index: 1); e2.setBytes(&s2, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(ta, index: 0); e2.setTexture(tb, index: 1); e2.setBytes(&s3, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(tb, index: 0); e2.setTexture(ta, index: 1)
-            disp(e2, pSmoothH, width, height)
+            disp(e2, pSmoothH, fw, fh)
 
             e2.setTexture(yB, index: 0); e2.setTexture(cB, index: 1); e2.setTexture(ta, index: 2)
             e2.setTexture(hud, index: 3); e2.setTexture(yB, index: 4); e2.setTexture(cB, index: 5)
@@ -747,16 +787,17 @@ final class FramePredictor {
         }
 
         if let e2 = cb.makeComputeCommandEncoder() {
-            var s1: Int32 = 1, s2: Int32 = 3, s3: Int32 = 8
+            let fw = ta.width, fh = ta.height
+            var s1: Int32 = 1, s2: Int32 = 2, s3: Int32 = 5
             e2.setTexture(ta, index: 0); e2.setTexture(tb, index: 1)
             e2.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0); e2.setBytes(&s1, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(tb, index: 0); e2.setTexture(ta, index: 1); e2.setBytes(&s2, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(ta, index: 0); e2.setTexture(tb, index: 1); e2.setBytes(&s3, length: 4, index: 1)
-            disp(e2, pFill, width, height)
+            disp(e2, pFill, fw, fh)
             e2.setTexture(tb, index: 0); e2.setTexture(ta, index: 1)
-            disp(e2, pSmoothH, width, height)
+            disp(e2, pSmoothH, fw, fh)
 
             e2.setTexture(yA, index: 0); e2.setTexture(cA, index: 1)
             e2.setTexture(yB, index: 2); e2.setTexture(cB, index: 3)
@@ -879,14 +920,14 @@ final class FramePredictor {
         float2 uv = (float2(gid) + 0.5) * invSize;
         float tempScale = float(p.w) / float(max(1u, tempFlow.get_width()));
 
-        float3 bPatch[9];
-        uint   cbPatch[9];
-        float bMinY = 1.0, bMaxY = 0.0;
+        half3 bPatch[9];
+        uint  cbPatch[9];
+        half bMinY = half(1.0), bMaxY = half(0.0);
         int k = 0;
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
                 uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(p.w - 1, p.h - 1)));
-                float3 v = yccB.read(q).rgb;
+                half3 v = half3(yccB.read(q).rgb);
                 bPatch[k] = v;
                 cbPatch[k] = cB.read(q).r;
                 bMinY = min(bMinY, v.x);
@@ -894,85 +935,123 @@ final class FramePredictor {
                 k++;
             }
         }
-        float patchContrast = bMaxY - bMinY;
+        float patchContrast = float(bMaxY - bMinY);
 
         auto evalRaw = [&](int2 shift) -> float {
             int2 baseA = int2(gid) + shift;
-            float colorCost = 0.0;
+            half colorCost = half(0.0);
             uint hamming = 0u;
             int kk = 0;
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
                     int2 qa = baseA + int2(dx, dy);
-                    float oob = (qa.x < 0 || qa.x >= p.w || qa.y < 0 || qa.y >= p.h) ? 0.04 : 0.0;
+                    half oob = (qa.x < 0 || qa.x >= p.w || qa.y < 0 || qa.y >= p.h) ? half(0.04) : half(0.0);
                     uint2 qc = uint2(clamp(qa, int2(0), int2(p.w - 1, p.h - 1)));
-                    float3 aVal = yccA.read(qc).rgb;
+                    half3 aVal = half3(yccA.read(qc).rgb);
                     uint ca = cA.read(qc).r;
-                    float3 d = abs(bPatch[kk] - aVal);
-                    colorCost += d.x + 1.8 * (d.y + d.z) + oob;
+                    half3 d = abs(bPatch[kk] - aVal);
+                    colorCost += d.x + half(1.8) * (d.y + d.z) + oob;
                     hamming += popcount(cbPatch[kk] ^ ca);
                     kk++;
                 }
             }
-            return float(hamming) * (1.0 / 216.0) + colorCost * (1.4 / 9.0);
+            return float(hamming) * (1.0 / 216.0) + float(colorCost) * (1.4 / 9.0);
         };
 
         int2 bestSeed = int2(0, 0);
         float bestSeedCost = 1e9;
+        float bestSeedRaw = 1e9;
         if (p.hasPrev != 0) {
             float2 centerF = prevFlow.sample(sLin, uv).xy * 2.0;
             float2 cInv = 1.0 / float2(prevFlow.get_width(), prevFlow.get_height());
-            float2 cands[6];
-            cands[0] = centerF;
-            cands[1] = prevFlow.sample(sLin, uv + float2( 2.0 * cInv.x, 0.0)).xy * 2.0;
-            cands[2] = prevFlow.sample(sLin, uv + float2(-2.0 * cInv.x, 0.0)).xy * 2.0;
-            cands[3] = prevFlow.sample(sLin, uv + float2(0.0,  2.0 * cInv.y)).xy * 2.0;
-            cands[4] = prevFlow.sample(sLin, uv + float2(0.0, -2.0 * cInv.y)).xy * 2.0;
-            cands[5] = (p.hasTemporal != 0) ? (tempFlow.sample(sLin, uv).xy * tempScale) : float2(0.0);
+            int2 cands[6];
+            cands[0] = int2(round(centerF));
+            cands[1] = int2(round(prevFlow.sample(sLin, uv + float2( 2.0 * cInv.x, 0.0)).xy * 2.0));
+            cands[2] = int2(round(prevFlow.sample(sLin, uv + float2(-2.0 * cInv.x, 0.0)).xy * 2.0));
+            cands[3] = int2(round(prevFlow.sample(sLin, uv + float2(0.0,  2.0 * cInv.y)).xy * 2.0));
+            cands[4] = int2(round(prevFlow.sample(sLin, uv + float2(0.0, -2.0 * cInv.y)).xy * 2.0));
+            cands[5] = (p.hasTemporal != 0) ? int2(round(tempFlow.sample(sLin, uv).xy * tempScale)) : cands[0];
 
             // On flat/low-texture surfaces (dark road shadows, flat white paint, sky), trust coarse centerF strongly
             // so flat patches never splinter or falsely snap to zero motion!
             float neighborPen = (patchContrast < 0.05) ? 0.05 : 0.015;
             for (int i = 0; i < 6; i++) {
-                int2 sh = int2(round(cands[i]));
+                int2 sh = cands[i];
+                bool dup = false;
+                for (int j = 0; j < i; j++) { if (sh.x == cands[j].x && sh.y == cands[j].y) { dup = true; break; } }
+                if (dup) continue;
                 float pen = (i == 0) ? 0.0 : (i == 5 ? 0.012 : neighborPen);
-                float c = evalRaw(sh) + pen;
-                if (c < bestSeedCost) { bestSeedCost = c; bestSeed = sh; }
+                float raw = evalRaw(sh);
+                float c = raw + pen;
+                if (c < bestSeedCost) { bestSeedCost = c; bestSeedRaw = raw; bestSeed = sh; }
             }
             // Only test (0,0) static jump when patch has real visual texture (prevents flat moving shadows snapping to 0!)
             if (patchContrast > 0.075) {
-                float c0 = evalRaw(int2(0, 0)) + 0.045;
-                if (c0 < bestSeedCost) { bestSeedCost = c0; bestSeed = int2(0, 0); }
+                bool dup0 = false;
+                for (int j = 0; j < 6; j++) { if (cands[j].x == 0 && cands[j].y == 0) { dup0 = true; break; } }
+                if (!dup0) {
+                    float raw0 = evalRaw(int2(0, 0));
+                    float c0 = raw0 + 0.045;
+                    if (c0 < bestSeedCost) { bestSeedCost = c0; bestSeedRaw = raw0; bestSeed = int2(0, 0); }
+                }
             }
         } else {
             bestSeed = int2(0, 0);
-            bestSeedCost = evalRaw(bestSeed);
+            bestSeedRaw = evalRaw(bestSeed);
+            bestSeedCost = bestSeedRaw;
             if (p.hasTemporal != 0) {
                 int2 tsh = int2(round(tempFlow.sample(sLin, uv).xy * tempScale));
-                float ct = evalRaw(tsh) + 0.01;
-                if (ct < bestSeedCost) { bestSeedCost = ct; bestSeed = tsh; }
+                if (tsh.x != 0 || tsh.y != 0) {
+                    float rawt = evalRaw(tsh);
+                    float ct = rawt + 0.01;
+                    if (ct < bestSeedCost) { bestSeedCost = ct; bestSeedRaw = rawt; bestSeed = tsh; }
+                }
             }
         }
 
         int R = p.searchR;
-        int2 bestShift = bestSeed;
-        float bestCost = 1e9;
-        float2 regAnchor = float2(bestSeed);
+        int2 bestOff = int2(0, 0);
+        float bestCost = bestSeedRaw;
+        float bestRaw = bestSeedRaw;
         float effSmoothW = (patchContrast < 0.045) ? (p.smoothW * 4.5) : p.smoothW;
-        for (int dy = -R; dy <= R; dy++) {
-            for (int dx = -R; dx <= R; dx++) {
-                int2 sh = bestSeed + int2(dx, dy);
-                float reg = effSmoothW * length(float2(sh) - regAnchor);
-                float c = evalRaw(sh) + reg;
-                if (c < bestCost) { bestCost = c; bestShift = sh; }
+        float rawG[25];
+        if (R == 2) {
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    float raw = (dx == 0 && dy == 0) ? bestSeedRaw : evalRaw(bestSeed + int2(dx, dy));
+                    rawG[(dy + 2) * 5 + (dx + 2)] = raw;
+                    float reg = effSmoothW * length(float2(float(dx), float(dy)));
+                    float c = raw + reg;
+                    if (c < bestCost) { bestCost = c; bestRaw = raw; bestOff = int2(dx, dy); }
+                }
+            }
+        } else {
+            for (int dy = -R; dy <= R; dy++) {
+                for (int dx = -R; dx <= R; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    float raw = evalRaw(bestSeed + int2(dx, dy));
+                    float reg = effSmoothW * length(float2(float(dx), float(dy)));
+                    float c = raw + reg;
+                    if (c < bestCost) { bestCost = c; bestRaw = raw; bestOff = int2(dx, dy); }
+                }
             }
         }
 
-        float cC = evalRaw(bestShift);
-        float cL = evalRaw(bestShift + int2(-1, 0));
-        float cR = evalRaw(bestShift + int2( 1, 0));
-        float cU = evalRaw(bestShift + int2( 0,-1));
-        float cD = evalRaw(bestShift + int2( 0, 1));
+        int2 bestShift = bestSeed + bestOff;
+        float cC = bestRaw;
+        float cL, cR, cU, cD;
+        if (R == 2) {
+            int bx = bestOff.x + 2, by = bestOff.y + 2;
+            cL = (bx > 0) ? rawG[by * 5 + (bx - 1)] : evalRaw(bestShift + int2(-1, 0));
+            cR = (bx < 4) ? rawG[by * 5 + (bx + 1)] : evalRaw(bestShift + int2( 1, 0));
+            cU = (by > 0) ? rawG[(by - 1) * 5 + bx] : evalRaw(bestShift + int2( 0,-1));
+            cD = (by < 4) ? rawG[(by + 1) * 5 + bx] : evalRaw(bestShift + int2( 0, 1));
+        } else {
+            cL = evalRaw(bestShift + int2(-1, 0));
+            cR = evalRaw(bestShift + int2( 1, 0));
+            cU = evalRaw(bestShift + int2( 0,-1));
+            cD = evalRaw(bestShift + int2( 0, 1));
+        }
         float denomX = (cL + cR - 2.0 * cC);
         float denomY = (cU + cD - 2.0 * cC);
         float subX = (denomX > 1e-4) ? clamp(0.5 * (cL - cR) / denomX, -0.5, 0.5) : 0.0;
@@ -1435,7 +1514,7 @@ final class FramePredictor {
         return out;
     }
     fragment float4 meshWarpFrag(MeshVOut in [[stage_in]]) {
-        float2 u = in.srcPos - in.pos.xy;
+        float2 u = in.srcPos - in.pos.xy * 2.0;
         return float4(u.x, u.y, 1.0, in.speed);
     }
 
@@ -1443,7 +1522,8 @@ final class FramePredictor {
                               texture2d<float, access::write> flowOut [[texture(1)]],
                               constant WarpP &p [[buffer(0)]], constant int &stride [[buffer(1)]],
                               uint2 gid [[thread_position_in_grid]]) {
-        if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
+        int fw = int(flowIn.get_width()), fh = int(flowIn.get_height());
+        if (int(gid.x) >= fw || int(gid.y) >= fh) return;
         float4 cur = flowIn.read(gid);
         if (cur.z > 0.5) { flowOut.write(cur, gid); return; }
         const int2 dirs[8] = { int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1) };
@@ -1452,7 +1532,7 @@ final class FramePredictor {
             rayS[d] = 1e9;
             for (int r = 1; r <= 6; r++) {
                 int2 q = int2(gid) + dirs[d] * (r * stride);
-                if (q.x < 0 || q.x >= p.w || q.y < 0 || q.y >= p.h) break;
+                if (q.x < 0 || q.x >= fw || q.y < 0 || q.y >= fh) break;
                 float4 v = flowIn.read(uint2(q));
                 if (v.z > 0.5) { float sc = v.w*2.0 + float(r)*0.5; rayU[d]=v.xy; rayS[d]=sc; if (sc<minS) { minS=sc; minW=v.w; } nf++; break; }
             }
@@ -1469,13 +1549,14 @@ final class FramePredictor {
                                texture2d<float, access::write> flowOut [[texture(1)]],
                                constant WarpP &p [[buffer(0)]],
                                uint2 gid [[thread_position_in_grid]]) {
-        if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
+        int fw = int(flowIn.get_width()), fh = int(flowIn.get_height());
+        if (int(gid.x) >= fw || int(gid.y) >= fh) return;
         float4 cur = flowIn.read(gid);
         if (cur.z > 0.85) { flowOut.write(cur, gid); return; }
         float2 acc = float2(0.0); float wSum = 0.0;
         for (int dy = -2; dy <= 2; dy++) {
             for (int dx = -2; dx <= 2; dx++) {
-                uint2 q = uint2(clamp(int2(gid) + int2(dx * 2, dy * 2), int2(0), int2(p.w - 1, p.h - 1)));
+                uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(fw - 1, fh - 1)));
                 float4 v = flowIn.read(q);
                 if (v.z > 0.5) {
                     float w = exp(-0.2 * float(dx*dx + dy*dy)) * (v.z < 0.85 ? 1.0 : 0.4);
@@ -1505,7 +1586,7 @@ final class FramePredictor {
         float2 size = float2(p.w, p.h), inv = 1.0 / size;
         float2 pos0 = float2(gid) + 0.5;
         float hud = hudMap.read(gid).r;
-        float4 tf = targetFlow.read(gid);
+        float4 tf = targetFlow.read(gid >> 1);
         float2 u = (tf.z > 0.5) ? tf.xy : float2(0.0);
         bool isHole = (tf.z < 0.85) && (hud < 0.68);
 
@@ -1663,7 +1744,7 @@ final class FramePredictor {
         float alpha = clamp(1.0 - oneMinusA, 0.01, 0.99);
         float hud = hudMap.sample(s, uv0).r;
 
-        float4 tf = targetFlow.read(gid);
+        float4 tf = targetFlow.read(gid >> 1);
         float2 uB = (tf.z > 0.5) ? tf.xy : float2(0.0);
         bool isHole = (tf.z < 0.85) && (hud < 0.68);
         if (hud >= 0.72) uB = float2(0.0);

@@ -115,6 +115,7 @@ final class Engine {
     private var latency = 0.050              // fixed capture-to-show delay for interpolation mode (seconds)
     private var readyHist: [Double] = []
     private var readyEst = 0.025             // recent capture-to-"frames ready" time for interpolation mode
+    private var interpLeadHist: [Double] = [] // rolling wall time from ingest -> mid ready for Metal Interp
     private var lastSched = 0.0
     private var interpolatorReady = false
 
@@ -170,7 +171,7 @@ final class Engine {
     func configure(width w: Int, height h: Int) throws {
         ingestLock.lock(); defer { ingestLock.unlock() }
         bumpEpoch()
-        prev = nil; predictorWarm = false; lastSched = 0; readyHist.removeAll(); repeats.reset()
+        prev = nil; predictorWarm = false; lastSched = 0; readyHist.removeAll(); interpLeadHist.removeAll(); repeats.reset()
         generator.stop(); interpolatorReady = false
         if latencyActivity == nil {
             latencyActivity = ProcessInfo.processInfo.beginActivity(
@@ -250,6 +251,17 @@ final class Engine {
     func newSourceBuffer() -> CVPixelBuffer? { predictor.newBuffer() }
     func copySourceBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? { predictor.copy(src) }
 
+    private func interpLead(after elapsed: Double) -> Double {
+        if elapsed > 0, elapsed < 0.02 {
+            interpLeadHist.append(elapsed)
+            if interpLeadHist.count > 30 { interpLeadHist.removeFirst() }
+        }
+        guard interpLeadHist.count >= 5 else { return min(max(elapsed + 0.0003, 0.0018), 0.0035) }
+        let v = interpLeadHist.sorted()
+        let p90 = v[min(v.count - 1, Int(Double(v.count) * 0.90))]
+        return min(max(p90 + 0.00035, 0.0014), 0.0040)
+    }
+
     private func ingest(_ pb: CVPixelBuffer, _ captured: Double, visible: Bool) {
         let now = hostNow()
         lock.lock(); nArrived += 1; lock.unlock()
@@ -270,25 +282,45 @@ final class Engine {
 
         let activeMode = mode
         let useGen = genOn
-
-        // Copy (or GPU-convert native YUY2 -> NV12 in 0.07 ms) into a private Metal-compatible NV12 buffer so
-        // the capture driver can immediately recycle its pool buffer.
-        guard let nv12 = predictor.copy(pb) else { return }
-        let cur: CVPixelBuffer
-        if useGen && activeMode == .interpolate && ensureInterpolator(), let gBuf = generator.copy(nv12) {
-            cur = gBuf
-            tagBT709(cur)
-        } else {
-            cur = nv12
-        }
-
         let gap = prev == nil ? 0 : cap - prevCap
         // Only update the smoothed game frame interval from genuinely new frames, never from forced maxHold
         // timeout refreshes on a still/paused screen (otherwise interval drifts from 33.3 ms to 50 ms!).
         if prev != nil, !isRepeat, gap > 0.004, gap < 0.2 { interval = interval * 0.8 + gap * 0.2 }
-        let bright = nRealTotal % 15 == 0 ? Engine.meanBrightness(cur) : -1
+
+        // PATH B1 FAST-FUSE: When native YUY2 (`yuvs`/`2vuy`) arrives in Metal Interp mode and we will
+        // run optical flow, fuse YUY2->NV12 directly into the optical flow command buffer (eliminating
+        // a full CPU-GPU sync bubble on every capture frame!).
+        let srcFmt = CVPixelBufferGetPixelFormatType(pb)
+        let isPackedYUY2 = (srcFmt == kCVPixelFormatType_422YpCbCr8_yuvs || srcFmt == kCVPixelFormatType_422YpCbCr8)
+        let isCut = diff > 42.0
+        let canFuseYUY2 = useGen
+            && (activeMode == .metalInterp2x || activeMode == .metalInterp4x)
+            && isPackedYUY2
+            && prev != nil && !isCut && !isRepeat && gap < 0.12
+            && (activeMode == .metalInterp2x ? gap > 0.022 : gap >= 0.011)
+
+        let cur: CVPixelBuffer
+        let fusedRaw: CVPixelBuffer?
+        if canFuseYUY2, let dst = predictor.newBuffer() {
+            cur = dst
+            fusedRaw = pb
+        } else {
+            // Copy (or GPU-convert native YUY2 -> NV12 in 0.07 ms) into a private Metal-compatible NV12 buffer so
+            // the capture driver can immediately recycle its pool buffer.
+            guard let nv12 = predictor.copy(pb) else { return }
+            if useGen && activeMode == .interpolate && ensureInterpolator(), let gBuf = generator.copy(nv12) {
+                cur = gBuf
+                tagBT709(cur)
+            } else {
+                cur = nv12
+            }
+            fusedRaw = nil
+        }
+
+        let wantBright = (nRealTotal % 15 == 0)
         nRealTotal += 1
-        lock.lock(); nReal += 1; arriveMs.append((now - cap) * 1000); if bright >= 0 { brightness = bright }; lock.unlock()
+        let brightPre = (wantBright && fusedRaw == nil) ? Engine.meanBrightness(cur) : -1
+        lock.lock(); nReal += 1; arriveMs.append((now - cap) * 1000); if brightPre >= 0 { brightness = brightPre }; lock.unlock()
         record("A,R,%.4f,%.4f,%.2f\n", now, cap, diff)
 
         // PATH A: Frame generation OFF -> present real frame immediately (~1.5 ms app delay).
@@ -304,7 +336,7 @@ final class Engine {
         }
 
         // PATH B1: PURE-METAL BIDIRECTIONAL INTERPOLATION (60 fps or 120 fps, zero overshoot / zero ADS rubber-band!)
-        // Interpolates strictly BETWEEN real Frame A and real Frame B (~2.1 ms GPU -> ~19 ms app delay at 60 fps).
+        // Interpolates strictly BETWEEN real Frame A and real Frame B (~1.7 ms GPU -> ~18.5 ms app delay at 60 fps).
         if activeMode == .metalInterp2x || activeMode == .metalInterp4x {
             let epoch = bumpEpoch()
             let p = prev
@@ -323,7 +355,6 @@ final class Engine {
                 predictor.resetTemporalState()
                 predictorWarm = true
             }
-            let isCut = diff > 42.0
             let stepInt = min(max(interval, 1.0 / 120.0), 1.0 / 15.0)
             guard let p, !isCut, !isRepeat else {
                 showQ.async {
@@ -341,31 +372,45 @@ final class Engine {
                     }
                     return
                 }
-                let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false)
+                let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false, rawYUY2Current: fusedRaw)
+                let finish = hostNow()
+                let lead = interpLead(after: finish - now)
+                if wantBright && fusedRaw != nil {
+                    let b = Engine.meanBrightness(cur)
+                    lock.lock(); brightness = b; lock.unlock()
+                }
                 lock.lock(); genMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 } else { nGen += 1 }; lock.unlock()
                 if let mid = r.frame {
-                    let tMid = max(hostNow(), now + 0.0035)
+                    let tMid = max(finish, now + lead)
                     showAt(mid, tMid, capturedAt: nil, kind: "G", epoch: epoch)
                     showAt(cur, tMid + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
                 } else {
+                    let showBuf = (fusedRaw.flatMap { predictor.copy($0) }) ?? cur
+                    prev = showBuf
                     showQ.async {
                         guard epoch == self.currentEpoch() else { return }
-                        self.show(cur, capturedAt: cap, kind: "R")
+                        self.show(showBuf, capturedAt: cap, kind: "R")
                     }
                 }
             } else {
                 if gap >= 0.022 {
                     let alphas: [Float] = [0.25, 0.50, 0.75]
                     var tBase = 0.0
-                    let res = predictor.interpolateMulti(previous: p, current: cur, alphas: alphas, isSceneCut: false) { idx, mid in
+                    let res = predictor.interpolateMulti(previous: p, current: cur, alphas: alphas, isSceneCut: false, rawYUY2Current: fusedRaw) { idx, mid in
                         if idx == 0 {
-                            tBase = max(hostNow(), now + 0.0035)
+                            let finish0 = hostNow()
+                            let lead = self.interpLead(after: finish0 - now)
+                            tBase = max(finish0, now + lead)
                             self.showAt(mid, tBase, capturedAt: nil, kind: "G", epoch: epoch)
                         } else {
                             let want = tBase + stepInt * Double(idx) * 0.25
                             if hostNow() > want + 0.001 { self.lock.lock(); self.nLateGen += 1; self.lock.unlock() }
                             self.showAt(mid, want, capturedAt: nil, kind: "G", epoch: epoch)
                         }
+                    }
+                    if wantBright && fusedRaw != nil {
+                        let b = Engine.meanBrightness(cur)
+                        lock.lock(); brightness = b; lock.unlock()
                     }
                     lock.lock()
                     genMs.append(res.seconds * 1000)
@@ -375,16 +420,24 @@ final class Engine {
                     if res.count > 0 {
                         showAt(cur, tBase + stepInt * 0.75, capturedAt: cap, kind: "R", epoch: epoch)
                     } else {
+                        let showBuf = (fusedRaw.flatMap { predictor.copy($0) }) ?? cur
+                        prev = showBuf
                         showQ.async {
                             guard epoch == self.currentEpoch() else { return }
-                            self.show(cur, capturedAt: cap, kind: "R")
+                            self.show(showBuf, capturedAt: cap, kind: "R")
                         }
                     }
                 } else if gap >= 0.011 {
-                    let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false)
+                    let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false, rawYUY2Current: fusedRaw)
+                    let finish = hostNow()
+                    let lead = interpLead(after: finish - now)
+                    if wantBright && fusedRaw != nil {
+                        let b = Engine.meanBrightness(cur)
+                        lock.lock(); brightness = b; lock.unlock()
+                    }
                     lock.lock(); genMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 } else { nGen += 1 }; lock.unlock()
                     if let mid = r.frame {
-                        let tMid = max(hostNow(), now + 0.0035)
+                        let tMid = max(finish, now + lead)
                         showAt(mid, tMid, capturedAt: nil, kind: "G", epoch: epoch)
                         showAt(cur, tMid + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
                     } else {
