@@ -122,7 +122,8 @@ final class NeuralUpscaler {
                 yTex: MTLTexture,
                 cTex: MTLTexture,
                 dstTex: MTLTexture,
-                isBT601: Int32) -> Bool {
+                isBT601: Int32,
+                fastResample: Bool = false) -> Bool {
         let inW = yTex.width, inH = yTex.height
         let outW = dstTex.width, outH = dstTex.height
         guard inW > 0, inH > 0, outW > 0, outH > 0,
@@ -146,10 +147,12 @@ final class NeuralUpscaler {
         if let enc = mcb.commandBuffer.makeComputeCommandEncoder() {
             var inSz = SIMD2<UInt32>(UInt32(inW), UInt32(inH))
             var bt = isBT601
+            var fast: Int32 = fastResample ? 1 : 0
             enc.setComputePipelineState(pCombine)
             enc.setBuffer(outBufs[s], offset: 0, index: 0)
             enc.setBytes(&inSz, length: 8, index: 1)
             enc.setBytes(&bt, length: 4, index: 2)
+            enc.setBytes(&fast, length: 4, index: 3)
             enc.setTexture(yTex, index: 0)
             enc.setTexture(cTex, index: 1)
             enc.setTexture(dstTex, index: 2)
@@ -321,10 +324,32 @@ final class NeuralUpscaler {
         return clamp(sum, mn, mx);
     }
 
-    // Fused 4K Neural Luma + 4K-Luma-Guided Co-Sited 4:2:2 Chroma -> Drawable BGRA8.
+    // Fast cell-cached 2x2 bilinear resample from 4K neural luma (1-4 half4 loads vs 9 for Catmull-Rom; ideal before RCAS).
+    inline float sampleSub4Bilinear(device const half4 *sub4, float2 sp, uint2 inSz) {
+        int2 p0 = int2(floor(sp));
+        float2 f = fract(sp);
+        int2 maxQ = int2(inSz * 2u) - 1;
+        int w = int(inSz.x);
+        int x0 = clamp(p0.x, 0, maxQ.x), x1 = clamp(p0.x + 1, 0, maxQ.x);
+        int y0 = clamp(p0.y, 0, maxQ.y), y1 = clamp(p0.y + 1, 0, maxQ.y);
+        int cx0 = x0 >> 1, cx1 = x1 >> 1, cy0 = y0 >> 1, cy1 = y1 >> 1;
+        half4 r0c0 = sub4[cy0 * w + cx0];
+        half4 r0c1 = (cx1 == cx0) ? r0c0 : sub4[cy0 * w + cx1];
+        half4 r1c0 = (cy1 == cy0) ? r0c0 : sub4[cy1 * w + cx0];
+        half4 r1c1 = (cy1 == cy0) ? r0c1 : ((cx1 == cx0) ? r1c0 : sub4[cy1 * w + cx1]);
+        bool b0 = (y0 & 1) != 0, b1 = (y1 & 1) != 0;
+        float v00 = saturate(float(b0 ? ((x0 & 1) ? r0c0.w : r0c0.z) : ((x0 & 1) ? r0c0.y : r0c0.x)));
+        float v10 = saturate(float(b0 ? ((x1 & 1) ? r0c1.w : r0c1.z) : ((x1 & 1) ? r0c1.y : r0c1.x)));
+        float v01 = saturate(float(b1 ? ((x0 & 1) ? r1c0.w : r1c0.z) : ((x0 & 1) ? r1c0.y : r1c0.x)));
+        float v11 = saturate(float(b1 ? ((x1 & 1) ? r1c1.w : r1c1.z) : ((x1 & 1) ? r1c1.y : r1c1.x)));
+        return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+    }
+
+    // Fused 4K Neural Luma + 4K-Luma-Guided Co-Sited 4:2:2 Chroma -> Drawable BGRA8/RGBA16F.
     kernel void combineArtCNN_NV12(device const half4 *sub4 [[buffer(0)]],
                                    constant uint2 &inSz [[buffer(1)]],
                                    constant int &isBT601 [[buffer(2)]],
+                                   constant int &fastResample [[buffer(3)]],
                                    texture2d<float, access::sample> yT [[texture(0)]],
                                    texture2d<float, access::sample> cT [[texture(1)]],
                                    texture2d<float, access::write> dst [[texture(2)]],
@@ -335,9 +360,14 @@ final class NeuralUpscaler {
 
         uint2 srSz = inSz * 2u;
         float2 uv = (float2(gid) + 0.5) / float2(ow, oh);
-        float yNew = (ow == srSz.x && oh == srSz.y)
-            ? sampleSub4(sub4, int2(gid), inSz)
-            : sampleSub4Catmull(sub4, uv * float2(srSz) - 0.5, inSz);
+        float yNew;
+        if (ow == srSz.x && oh == srSz.y) {
+            yNew = sampleSub4(sub4, int2(gid), inSz);
+        } else if (fastResample != 0) {
+            yNew = sampleSub4Bilinear(sub4, uv * float2(srSz) - 0.5, inSz);
+        } else {
+            yNew = sampleSub4Catmull(sub4, uv * float2(srSz) - 0.5, inSz);
+        }
 
         float2 cRaw;
         uint cw = cT.get_width(), ch = cT.get_height();

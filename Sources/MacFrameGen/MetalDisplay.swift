@@ -68,6 +68,11 @@ final class MetalDisplay {
     private var postTexF16: MTLTexture?
     private var scalerKey = ""
 
+    /// Exposes the shared Metal device and command queue so `FramePredictor` can pipeline optical flow directly
+    /// ahead of upscaling/display with zero CPU-GPU synchronization bubble.
+    var metalDevice: MTLDevice { dev }
+    var commandQueue: MTLCommandQueue { queue }
+
     var neuralAvailable: Bool { neural?.isAvailable ?? false }
 
     private let lock = NSLock()
@@ -199,7 +204,8 @@ final class MetalDisplay {
             // Path 1: Neural 4K (`ArtCNN_C4F16`) in full 16-bit FP16 -> fused RCAS + Deband + XDR EDR!
             if wantScale, upscaler.isNeural, let neural, let postIn = ensurePostF16(w: outW, h: outH) {
                 let mcb = MPSCommandBuffer(from: queue)
-                if neural.encode(to: mcb, variant: .natural, yTex: yT, cTex: cT, dstTex: postIn, isBT601: isBT601) {
+                let fastBilinear = (upscaler == .neuralSharp)
+                if neural.encode(to: mcb, variant: .natural, yTex: yT, cTex: cT, dstTex: postIn, isBT601: isBT601, fastResample: fastBilinear) {
                     if let enc = mcb.commandBuffer.makeComputeCommandEncoder() {
                         var pp = makePostParams(rcas: upscaler == .neuralSharp ? 0.45 : 0.0, hdr: hdr)
                         enc.setComputePipelineState(pPost)
@@ -483,27 +489,34 @@ final class MetalDisplay {
         constexpr float3 lumaW = float3(0.2126, 0.7152, 0.0722);
 
         float3 e = src.read(gid).rgb;
+        bool need5 = (p.rcasStrength > 0.001 || p.deband > 0.5);
+        float3 b = e, d = e, f = e, hN = e;
+        if (need5) {
+            b  = src.read(uint2(clamp(pt + int2(0, -1), int2(0), mxP))).rgb;
+            d  = src.read(uint2(clamp(pt + int2(-1, 0), int2(0), mxP))).rgb;
+            f  = src.read(uint2(clamp(pt + int2( 1, 0), int2(0), mxP))).rgb;
+            hN = src.read(uint2(clamp(pt + int2(0,  1), int2(0), mxP))).rgb;
+        }
 
-        // 1. Edge-aware gradient debanding (only activates on ultra-flat 8-bit banding gradients < 4.5/255!)
+        // 1. Gated edge-aware gradient debanding: only fetches wide taps when the 5-tap neighborhood is already flat!
         if (p.deband > 0.5) {
-            float3 n0 = src.read(uint2(clamp(pt + int2( 3,  1), int2(0), mxP))).rgb;
-            float3 n1 = src.read(uint2(clamp(pt + int2(-1,  3), int2(0), mxP))).rgb;
-            float3 n2 = src.read(uint2(clamp(pt + int2(-3, -1), int2(0), mxP))).rgb;
-            float3 n3 = src.read(uint2(clamp(pt + int2( 1, -3), int2(0), mxP))).rgb;
-            float3 dMax3 = max(max(abs(e - n0), abs(e - n1)), max(abs(e - n2), abs(e - n3)));
-            float dMax = max(dMax3.r, max(dMax3.g, dMax3.b));
-            if (dMax < 0.018) {
-                float3 avg = 0.25 * (n0 + n1 + n2 + n3);
-                e = mix(e, avg, smoothstep(0.018, 0.006, dMax));
+            float3 d5 = max(max(abs(e - b), abs(e - d)), max(abs(e - f), abs(e - hN)));
+            if (max(d5.r, max(d5.g, d5.b)) < 0.016) {
+                float3 n0 = src.read(uint2(clamp(pt + int2( 3,  1), int2(0), mxP))).rgb;
+                float3 n1 = src.read(uint2(clamp(pt + int2(-1,  3), int2(0), mxP))).rgb;
+                float3 n2 = src.read(uint2(clamp(pt + int2(-3, -1), int2(0), mxP))).rgb;
+                float3 n3 = src.read(uint2(clamp(pt + int2( 1, -3), int2(0), mxP))).rgb;
+                float3 dMax3 = max(max(abs(e - n0), abs(e - n1)), max(abs(e - n2), abs(e - n3)));
+                float dMax = max(dMax3.r, max(dMax3.g, dMax3.b));
+                if (dMax < 0.018) {
+                    float3 avg = 0.25 * (n0 + n1 + n2 + n3);
+                    e = mix(e, avg, smoothstep(0.018, 0.006, dMax));
+                }
             }
         }
 
-        // 2. Luma-preserving AMD FidelityFX RCAS sharpening
+        // 2. Luma-preserving AMD FidelityFX RCAS sharpening (reuses b, d, f, hN already loaded above!)
         if (p.rcasStrength > 0.001) {
-            float3 b  = src.read(uint2(clamp(pt + int2(0, -1), int2(0), mxP))).rgb;
-            float3 d  = src.read(uint2(clamp(pt + int2(-1, 0), int2(0), mxP))).rgb;
-            float3 f  = src.read(uint2(clamp(pt + int2( 1, 0), int2(0), mxP))).rgb;
-            float3 hN = src.read(uint2(clamp(pt + int2(0,  1), int2(0), mxP))).rgb;
             float bL = dot(b,  lumaW);
             float dL = dot(d,  lumaW);
             float eL = dot(e,  lumaW);

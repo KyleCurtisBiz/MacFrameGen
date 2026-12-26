@@ -3,28 +3,24 @@ import AVFoundation
 import QuartzCore
 import ScreenCaptureKit
 
-/// How the 16:9 console feed fits inside taller displays like the 16:10 MacBook Pro XDR screen (cycle with `Z`).
+/// How the 16:9 console feed fits inside taller displays like the 16:10 MacBook Pro XDR screen (toggle with `Z`).
 enum DisplayFillMode: String, CaseIterable {
     /// Exact 16:9 aspect ratio (zero distortion, full HUD, black bars top/bottom on 16:10 displays).
     case fit = "fit"
     /// Stretches 16:9 cleanly to fill 16:10 edge-to-edge (zero HUD cut off, ~11% taller).
     case stretch = "stretch"
-    /// Zooms 16:9 to fill top-to-bottom with zero distortion (crops ~5% off left and right edges).
-    case zoom = "zoom"
 
     var label: String {
         switch self {
-        case .fit: return "Fit (16:9, No Distortion)"
+        case .fit: return "Normal (16:9)"
         case .stretch: return "Stretch to Fill (16:10)"
-        case .zoom: return "Zoom to Fill (Crop Sides)"
         }
     }
 
     var next: DisplayFillMode {
         switch self {
         case .fit: return .stretch
-        case .stretch: return .zoom
-        case .zoom: return .fit
+        case .stretch: return .fit
         }
     }
 }
@@ -66,7 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ n: Notification) {
         openLog()
-        guard let disp = MetalDisplay(), let pred = FramePredictor() else {
+        guard let disp = MetalDisplay(),
+              let pred = FramePredictor(device: disp.metalDevice, queue: disp.commandQueue) else {
             fail("Could not initialize Metal graphics on this Mac.")
             return
         }
@@ -334,10 +331,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             boxW = bounds.width
             boxH = bounds.height
             gravity = .resize
-        case .zoom:
-            boxW = max(bounds.width, bounds.height * aspect)
-            boxH = boxW / aspect
-            gravity = .resizeAspect
         }
         let rect = CGRect(x: (bounds.width - boxW) * 0.5, y: (bounds.height - boxH) * 0.5, width: boxW, height: boxH)
         let sc = window.screen?.backingScaleFactor ?? 2
@@ -448,7 +441,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func cycleFillMode() { setFillMode(fillMode.next) }
     @objc private func selectFillFit() { setFillMode(.fit) }
     @objc private func selectFillStretch() { setFillMode(.stretch) }
-    @objc private func selectFillZoom() { setFillMode(.zoom) }
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast GPU mode \(engine.turbo ? "on" : "off")") }
@@ -540,10 +532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item(c, "HDR Boost Off (Standard SDR)", #selector(selectHDROff), "", bare: false, target: self)
         item(c, "Cycle HDR Boost", #selector(cycleHDR), "h", target: self)
         c.addItem(.separator())
-        item(c, "Screen: Fit (16:9)", #selector(selectFillFit), "", bare: false, target: self)
+        item(c, "Screen: Normal (16:9)", #selector(selectFillFit), "", bare: false, target: self)
         item(c, "Screen: Stretch to Fill (16:10)", #selector(selectFillStretch), "", bare: false, target: self)
-        item(c, "Screen: Zoom to Fill (Crop Sides)", #selector(selectFillZoom), "", bare: false, target: self)
-        item(c, "Cycle Screen Fit", #selector(cycleFillMode), "z", target: self)
+        item(c, "Toggle Stretch / Normal", #selector(cycleFillMode), "z", target: self)
         c.addItem(.separator())
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
@@ -603,7 +594,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectHDROff): item.state = engine.hdrMode == .off ? .on : .off
         case #selector(selectFillFit): item.state = fillMode == .fit ? .on : .off
         case #selector(selectFillStretch): item.state = fillMode == .stretch ? .on : .off
-        case #selector(selectFillZoom): item.state = fillMode == .zoom ? .on : .off
         case #selector(toggleTuneCard): item.state = defaults.bool(forKey: Key.tuneCard) ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off

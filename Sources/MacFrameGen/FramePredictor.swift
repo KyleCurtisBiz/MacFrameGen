@@ -66,8 +66,9 @@ final class FramePredictor {
         var w: Int32; var h: Int32; var meshW: Int32; var meshH: Int32
     }
 
-    init?() {
-        guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
+    init?(device sharedDevice: MTLDevice? = nil, queue sharedQueue: MTLCommandQueue? = nil) {
+        guard let d = sharedDevice ?? MTLCreateSystemDefaultDevice(),
+              let q = sharedQueue ?? d.makeCommandQueue() else { return nil }
         dev = d; queue = q
         CVMetalTextureCacheCreate(nil, nil, d, nil, &texCache)
         guard let lib = try? d.makeLibrary(source: FramePredictor.shaderSource, options: nil) else { return nil }
@@ -479,6 +480,68 @@ final class FramePredictor {
         e.setBytes(&uyvyFlag, length: 4, index: 0)
         disp(e, pYuy2ToNV12, w / 2, h)
         return srcCV
+    }
+
+    /// Asynchronous zero-sync bidirectional interpolation (for 60 fps `metal60` on a shared Metal command queue).
+    /// Commits optical flow + `Mid(A, B)` to `queue` and returns `mid` in ~0.15 ms CPU without blocking so
+    /// `MetalDisplay` can immediately enqueue Neural 4K + EDR right behind it on the same GPU queue (zero sync bubble!).
+    func interpolateSingleAsync(previous A: CVPixelBuffer, current B: CVPixelBuffer, alpha: Float = 0.5,
+                                isSceneCut: Bool = false, rawYUY2Current: CVPixelBuffer? = nil,
+                                onComplete: @escaping (Double, Double) -> Void) -> CVPixelBuffer? {
+        guard let out = newBuffer(),
+              let (yA, k1) = makeTex(A, 0, .r8Unorm), let (cA, k2) = makeTex(A, 1, .rg8Unorm),
+              let (yB, k3) = makeTex(B, 0, .r8Unorm), let (cB, k4) = makeTex(B, 1, .rg8Unorm),
+              let (oY, k5) = makeTex(out, 0, .r8Unorm), let (oC, k6) = makeTex(out, 1, .rg8Unorm),
+              let h0 = hudTex0, let h1 = hudTex1, let mf = meshField, let pf = prevFlow, let fc1 = fClean1,
+              let ta = tgtA, let tb = tgtB, let dt = depthTex,
+              let cb = queue.makeCommandBuffer()
+        else { return nil }
+
+        let tBack: Float = isSceneCut ? 0.0 : -(1.0 - min(max(alpha, 0.01), 0.99))
+        var wp = WarpP(t: tBack, tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
+
+        guard let e = cb.makeComputeCommandEncoder() else { return nil }
+        var kRaw: CVMetalTexture?
+        if let rawB = rawYUY2Current {
+            kRaw = encodeYUY2ToNV12(e, raw: rawB, dstY: yB, dstC: cB)
+            propagateColorMatrix(from: rawB, to: B)
+        }
+        if lastPrevId != ObjectIdentifier(A) { hasPrevPyramid = false; hasTemporalFlow = false }
+        encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
+        e.endEncoding()
+
+        if let blit = cb.makeBlitCommandEncoder() {
+            blit.copy(from: fc1, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                      sourceSize: MTLSize(width: meshW, height: meshH, depth: 1),
+                      to: pf, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+            blit.copy(from: globalFlowBuf, sourceOffset: 0, to: prevGlobalFlowBuf, destinationOffset: 0, size: 32)
+            blit.endEncoding()
+        }
+
+        encodeMeshAndInterp(cb, yA: yA, cA: cA, yB: yB, cB: cB, hud: h1, mf: mf, fc: fc1, ta: ta, tb: tb, dt: dt, oY: oY, oC: oC, wp: &wp)
+
+        // Retain source/destination CVPixelBuffers & CVMetalTextures until GPU completes this command buffer!
+        let retained: (CVPixelBuffer, CVPixelBuffer, CVPixelBuffer, CVPixelBuffer?, CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture?) =
+            (A, B, out, rawYUY2Current, k1, k2, k3, k4, k5, k6, kRaw)
+        let tSubmit = hostNow()
+        cb.addCompletedHandler { buf in
+            _ = retained
+            let doneAt = hostNow()
+            let gpuSec = buf.gpuEndTime - buf.gpuStartTime
+            let sec = (gpuSec > 0 && gpuSec < 0.1) ? gpuSec : (doneAt - tSubmit)
+            onComplete(sec, doneAt)
+        }
+        cb.commit()
+
+        swap(&hudTex0, &hudTex1)
+        swap(&pyrYcc0, &pyrYcc1)
+        swap(&pyrCen0, &pyrCen1)
+        lastPrevId = ObjectIdentifier(B)
+        hasTemporalFlow = !isSceneCut
+        propagateColorMatrix(from: B, to: out)
+        cacheFlushCount &+= 1
+        if cacheFlushCount % 120 == 0, let cache = texCache { CVMetalTextureCacheFlush(cache, 0) }
+        return out
     }
 
     /// Pure-Metal bidirectional interpolation (60 fps: `alpha = 0.5`) strictly BETWEEN real frames `A` and `B`.

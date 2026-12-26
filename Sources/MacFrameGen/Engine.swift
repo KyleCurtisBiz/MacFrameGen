@@ -122,6 +122,8 @@ final class Engine {
     private var readyHist: [Double] = []
     private var readyEst = 0.025             // recent capture-to-"frames ready" time for interpolation mode
     private var interpLeadHist: [Double] = [] // rolling wall time from ingest -> mid ready for Metal Interp
+    private var genGpuEst = 0.0018           // smoothed GPU duration of optical flow + Mid(A,B) for zero-sync pacing
+    private var lastGenDoneAt = 0.0          // host time when the latest async gen command buffer finished on GPU
     private var lastSched = 0.0
     private var interpolatorReady = false
 
@@ -378,19 +380,34 @@ final class Engine {
                     }
                     return
                 }
-                let r = predictor.interpolateSingle(previous: p, current: cur, alpha: 0.5, isSceneCut: false, rawYUY2Current: fusedRaw)
-                let finish = hostNow()
-                let lead = interpLead(after: finish - now)
-                if wantBright && fusedRaw != nil {
-                    let b = Engine.meanBrightness(cur)
-                    lock.lock(); brightness = b; lock.unlock()
+                // Zero-sync GPU pipelining: enqueue optical flow + Mid(A,B) on the shared Metal queue and immediately
+                // enqueue Mid's Neural 4K + XDR pass right behind it (0.0 ms CPU wakeup / timer bubble!).
+                let mid = predictor.interpolateSingleAsync(previous: p, current: cur, alpha: 0.5, isSceneCut: false, rawYUY2Current: fusedRaw) { [weak self] gpuSec, doneAt in
+                    guard let self else { return }
+                    let bright = (wantBright && fusedRaw != nil) ? Engine.meanBrightness(cur) : -1
+                    self.lock.lock()
+                    self.genMs.append(gpuSec * 1000)
+                    self.lastGenDoneAt = doneAt
+                    if gpuSec > 0.0005 && gpuSec < 0.015 {
+                        self.genGpuEst = self.genGpuEst * 0.8 + gpuSec * 0.2
+                    }
+                    if bright >= 0 { self.brightness = bright }
+                    self.lock.unlock()
                 }
-                lock.lock(); genMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 } else { nGen += 1 }; lock.unlock()
-                if let mid = r.frame {
-                    let tMid = max(finish, now + lead)
-                    showAt(mid, tMid, capturedAt: nil, kind: "G", epoch: epoch)
-                    showAt(cur, tMid + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
+                if let mid {
+                    lock.lock()
+                    nGen += 1
+                    let genEst = min(max(genGpuEst, 0.0012), 0.0032)
+                    lock.unlock()
+                    // Submit Mid immediately on showQ so MPSGraph encodes on CPU while optical flow runs on GPU!
+                    showQ.async {
+                        guard epoch == self.currentEpoch() else { return }
+                        self.show(mid, capturedAt: nil, due: now + genEst, kind: "G", pipelinedAfterGen: true)
+                    }
+                    // Schedule Real B exactly half a game frame after Mid starts on GPU -> locked 16.67 ms spacing!
+                    showAt(cur, now + genEst + stepInt * 0.5, capturedAt: cap, kind: "R", epoch: epoch)
                 } else {
+                    lock.lock(); nFail += 1; lock.unlock()
                     let showBuf = (fusedRaw.flatMap { predictor.copy($0) }) ?? cur
                     prev = showBuf
                     showQ.async {
@@ -609,7 +626,8 @@ final class Engine {
         t.resume()
     }
 
-    private func show(_ buf: CVPixelBuffer, capturedAt: Double?, due: Double = 0, kind: String = "R", gpuDone: DispatchSemaphore? = nil) {
+    private func show(_ buf: CVPixelBuffer, capturedAt: Double?, due: Double = 0, kind: String = "R",
+                      gpuDone: DispatchSemaphore? = nil, pipelinedAfterGen: Bool = false) {
         let upMode = upscaler
         let hdr = hdrMode
         let tSubmit = hostNow()
@@ -617,7 +635,18 @@ final class Engine {
             gpuDone?.signal()
             guard let self else { return }
             self.lock.lock()
-            if gpuMs > 0 { self.upMs.append(gpuMs) }
+            if self.lastShown > 0 {
+                let gap = (finishedAt - self.lastShown) * 1000.0
+                if gap > 0 && gap < 250 { self.showGaps.append(gap) }
+            }
+            self.lastShown = finishedAt
+            if pipelinedAfterGen {
+                // Exclude queued wait behind optical flow so reported upscale ms reflects true upscale work.
+                let pureMs = (finishedAt - max(tSubmit, self.lastGenDoneAt)) * 1000.0
+                if pureMs > 0.05 && pureMs < 100 { self.upMs.append(pureMs) }
+            } else if gpuMs > 0 {
+                self.upMs.append(gpuMs)
+            }
             if let c = capturedAt { self.delayMs.append((finishedAt - c) * 1000) }
             self.lock.unlock()
         }
@@ -627,14 +656,14 @@ final class Engine {
             lock.lock()
             nDropDraw += 1
             if let c = capturedAt { delayMs.append((tSubmit - c) * 1000) }
+            if lastShown > 0 { showGaps.append((tSubmit - lastShown) * 1000) }
+            lastShown = tSubmit
             lock.unlock()
         }
         let t = hostNow()
         lock.lock()
         nShown += 1
         if probe != nil { probeHanded += 1 }
-        if lastShown > 0 { showGaps.append((t - lastShown) * 1000) }
-        lastShown = t
         lock.unlock()
         record("S,%@,%.4f,%.4f,%.4f\n", kind, t, due, capturedAt ?? 0)
     }
