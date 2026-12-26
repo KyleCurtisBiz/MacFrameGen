@@ -5,9 +5,9 @@ import MetalPerformanceShadersGraph
 
 /// Selectable live upscaler modes (cycle with `U` or pick from the Controls menu).
 enum UpscalerMode: String, CaseIterable {
-    /// 7-layer MIT-licensed ArtCNN_C4F16_DS (Denoise + Sharpen) on Apple Silicon Neural Accelerators + 4K luma-guided 4:2:2 chroma.
-    case neuralCrisp = "neural-crisp"
-    /// 7-layer MIT-licensed ArtCNN_C4F16 (Natural / Faithful, +2.8 to +3.3 dB over Apple MetalFX) + 4K luma-guided 4:2:2 chroma.
+    /// 7-layer MIT-licensed ArtCNN_C4F16 (Natural) + native-pixel AMD RCAS sharpening + 4K luma-guided 4:2:2 chroma.
+    case neuralSharp = "neural-sharp"
+    /// 7-layer MIT-licensed ArtCNN_C4F16 (Natural / unsharpened, +2.8 to +3.3 dB over Apple MetalFX) + 4K luma-guided 4:2:2 chroma.
     case neural = "neural"
     /// Apple MetalFX Spatial + zero-ringing AMD FidelityFX RCAS sharpening (~0.55 ms GPU, zero added latency).
     case metalFXSharp = "metalfx-sharp"
@@ -18,7 +18,7 @@ enum UpscalerMode: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .neuralCrisp: return "Neural 4K Crisp (ArtCNN DS)"
+        case .neuralSharp: return "Neural 4K + Sharp (ArtCNN + RCAS)"
         case .neural: return "Neural 4K Natural (ArtCNN)"
         case .metalFXSharp: return "MetalFX + Sharp (Fast)"
         case .metalFX: return "Apple MetalFX (Classic)"
@@ -28,7 +28,7 @@ enum UpscalerMode: String, CaseIterable {
 
     var shortTag: String {
         switch self {
-        case .neuralCrisp: return "neural-crisp"
+        case .neuralSharp: return "neural+rcas"
         case .neural: return "neural"
         case .metalFXSharp: return "mfx+rcas"
         case .metalFX: return "metalFX"
@@ -38,15 +38,15 @@ enum UpscalerMode: String, CaseIterable {
 
     var next: UpscalerMode {
         switch self {
-        case .neuralCrisp: return .neural
+        case .neuralSharp: return .neural
         case .neural: return .metalFXSharp
         case .metalFXSharp: return .metalFX
         case .metalFX: return .off
-        case .off: return .neuralCrisp
+        case .off: return .neuralSharp
         }
     }
 
-    var isNeural: Bool { self == .neuralCrisp || self == .neural }
+    var isNeural: Bool { self == .neuralSharp || self == .neural }
     var isActive: Bool { self != .off }
 }
 

@@ -17,7 +17,7 @@ struct Options {
       --selftest-size <WxH>   size of the test stream (default 1920x1080)
       --selftest-seconds <n>  how long the self-test runs (default 6)
       --selftest-stress       restart the pipeline twice a second during the self-test
-      --upscaler <mode>       upscaler mode: neural-crisp (default, ArtCNN DS), neural (ArtCNN natural),
+      --upscaler <mode>       upscaler mode: neural-sharp (default, ArtCNN + RCAS), neural (ArtCNN natural),
                               metalfx-sharp (Apple MetalFX + RCAS), metalfx (Apple MetalFX), or off (Catmull-Rom)
       --no-upscale            start with the upscaler off (same as --upscaler off)
       --no-turbo              start with GPU warmer off (saves ~8W on battery, slower GPU clocks)

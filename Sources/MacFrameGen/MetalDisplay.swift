@@ -114,11 +114,26 @@ final class MetalDisplay {
                 if CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4) { isBT601 = 1 }
             }
 
-            // Fast-path Neural 4K Super-Resolution (`ArtCNN_C4F16` / `ArtCNN_C4F16_DS`) on M5 Neural Accelerators!
+            // Fast-path Neural 4K Super-Resolution (`ArtCNN_C4F16` Natural, optionally followed by native-pixel RCAS)!
             if wantScale, upscaler.isNeural, let neural {
                 let mcb = MPSCommandBuffer(from: queue)
-                let variant: NeuralUpscaler.Variant = (upscaler == .neuralCrisp) ? .crisp : .natural
-                if neural.encode(to: mcb, variant: variant, yTex: yT, cTex: cT, dstTex: dstTex, isBT601: isBT601) {
+                let wantSharp = (upscaler == .neuralSharp)
+                let neuralDst: MTLTexture
+                if wantSharp, let rIn = ensureRCASIn(w: outW, h: outH, usage: .shaderWrite) {
+                    neuralDst = rIn
+                } else {
+                    neuralDst = dstTex
+                }
+                if neural.encode(to: mcb, variant: .natural, yTex: yT, cTex: cT, dstTex: neuralDst, isBT601: isBT601) {
+                    if wantSharp && neuralDst !== dstTex, let enc = mcb.commandBuffer.makeComputeCommandEncoder() {
+                        // ArtCNN has zero artificial sharpening or jaggies, so 0.45 RCAS adds crisp micro-contrast cleanly.
+                        var sharp: Float = 0.45
+                        enc.setComputePipelineState(pRCAS)
+                        enc.setTexture(neuralDst, index: 0); enc.setTexture(dstTex, index: 1)
+                        enc.setBytes(&sharp, length: 4, index: 0)
+                        dispatch(enc, pRCAS, outW, outH)
+                        enc.endEncoding()
+                    }
                     let retained: (CVPixelBuffer, CVMetalTexture, CVMetalTexture) = (pb, kY, kC)
                     let tSubmit = hostNow()
                     mcb.commandBuffer.addCompletedHandler { [weak self] _ in
@@ -229,9 +244,10 @@ final class MetalDisplay {
     }
 
     private func ensureRCASIn(w: Int, h: Int, usage: MTLTextureUsage) -> MTLTexture? {
-        if let r = rcasInTex, r.width == w, r.height == h { return r }
+        let want: MTLTextureUsage = [usage, .shaderRead, .shaderWrite]
+        if let r = rcasInTex, r.width == w, r.height == h, r.usage.contains(want) { return r }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-        td.usage = [usage, .shaderRead]
+        td.usage = want
         td.storageMode = .private
         rcasInTex = dev.makeTexture(descriptor: td)
         return rcasInTex

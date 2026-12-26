@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         defaults.register(defaults: [
             Key.gen: true,
             Key.mode: FrameGenMode.metalInterp2x.rawValue,
-            Key.upscaler: UpscalerMode.neuralCrisp.rawValue,
+            Key.upscaler: UpscalerMode.neuralSharp.rawValue,
             Key.tuneCard: true,
             Key.turbo: true,
             Key.even: true,
@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if let saved = defaults.string(forKey: Key.upscaler), let u = UpscalerMode(rawValue: saved) {
             engine.upscaler = u
         } else {
-            engine.upscaler = .neuralCrisp
+            engine.upscaler = .neuralSharp
         }
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -352,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func cycleUpscaler() { setUpscaler(engine.upscaler.next) }
-    @objc private func selectUpNeuralCrisp() { setUpscaler(.neuralCrisp) }
+    @objc private func selectUpNeuralSharp() { setUpscaler(.neuralSharp) }
     @objc private func selectUpNeural() { setUpscaler(.neural) }
     @objc private func selectUpMetalFXSharp() { setUpscaler(.metalFXSharp) }
     @objc private func selectUpMetalFX() { setUpscaler(.metalFX) }
@@ -436,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item(c, "Interpolate 60 fps (Apple)", #selector(selectInterpolate), "", bare: false, target: self)
         item(c, "Cycle Mode", #selector(cycleMode), "m", target: self)
         c.addItem(.separator())
-        item(c, "Neural 4K Crisp (ArtCNN DS)", #selector(selectUpNeuralCrisp), "", bare: false, target: self)
+        item(c, "Neural 4K + Sharp (ArtCNN + RCAS)", #selector(selectUpNeuralSharp), "", bare: false, target: self)
         item(c, "Neural 4K Natural (ArtCNN)", #selector(selectUpNeural), "", bare: false, target: self)
         item(c, "MetalFX + Sharp (Fast)", #selector(selectUpMetalFXSharp), "", bare: false, target: self)
         item(c, "Apple MetalFX (Classic)", #selector(selectUpMetalFX), "", bare: false, target: self)
@@ -491,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectPredict2x): item.state = engine.mode == .predict2x ? .on : .off
         case #selector(selectPredict4x): item.state = engine.mode == .predict4x ? .on : .off
         case #selector(selectInterpolate): item.state = engine.mode == .interpolate ? .on : .off
-        case #selector(selectUpNeuralCrisp): item.state = engine.upscaler == .neuralCrisp ? .on : .off
+        case #selector(selectUpNeuralSharp): item.state = engine.upscaler == .neuralSharp ? .on : .off
         case #selector(selectUpNeural): item.state = engine.upscaler == .neural ? .on : .off
         case #selector(selectUpMetalFXSharp): item.state = engine.upscaler == .metalFXSharp ? .on : .off
         case #selector(selectUpMetalFX): item.state = engine.upscaler == .metalFX ? .on : .off

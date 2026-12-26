@@ -60,7 +60,7 @@ final class Engine {
     private var cfgLock = os_unfair_lock()
     private var _genOn = true
     private var _mode: FrameGenMode = .predict2x
-    private var _upscaler: UpscalerMode = .neuralCrisp
+    private var _upscaler: UpscalerMode = .neuralSharp
     private var _evenPacing = true
     private var _turbo = true
     private var _windowVisible = true
