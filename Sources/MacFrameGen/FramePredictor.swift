@@ -37,6 +37,7 @@ final class FramePredictor {
     private let meshPipe: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
     private let globalFlowBuf: MTLBuffer
+    private let prevGlobalFlowBuf: MTLBuffer
 
     private var meshW = 0, meshH = 0
     private var dims: [(Int, Int)] = []
@@ -80,14 +81,15 @@ final class FramePredictor {
               let pFill = mkP("fillFlowHoles"), let pSmoothH = mkP("smoothHoleFlow"), let pSynth = mkP("finalSynthesize"),
               let pYuy2 = mkP("yuy2ToNV12"),
               let vFn = lib.makeFunction(name: "meshWarpVert"), let fFn = lib.makeFunction(name: "meshWarpFrag"),
-              let gBuf = d.makeBuffer(length: 16, options: .storageModePrivate)
+              let gBuf = d.makeBuffer(length: 32, options: .storageModePrivate),
+              let pgBuf = d.makeBuffer(length: 32, options: .storageModePrivate)
         else { return nil }
         self.pPack = pPack; self.pDown = pDown; self.pCensus = pCensus
         self.pPyr = pPyr; self.pMed = pMed; self.pSmooth = pSmooth
         self.pFbMark = pFbMark; self.pFbInpaint = pFbInpaint
         self.pHud = pHud; self.pGlobalFlow = pGlobalFlow; self.pToMesh = pToMesh
         self.pFill = pFill; self.pSmoothH = pSmoothH; self.pSynth = pSynth; self.pYuy2ToNV12 = pYuy2
-        self.globalFlowBuf = gBuf
+        self.globalFlowBuf = gBuf; self.prevGlobalFlowBuf = pgBuf
 
         let rDesc = MTLRenderPipelineDescriptor()
         rDesc.vertexFunction = vFn; rDesc.fragmentFunction = fFn
@@ -337,6 +339,7 @@ final class FramePredictor {
             blit.copy(from: fc1, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                       sourceSize: MTLSize(width: meshW, height: meshH, depth: 1),
                       to: pf, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+            blit.copy(from: globalFlowBuf, sourceOffset: 0, to: prevGlobalFlowBuf, destinationOffset: 0, size: 32)
             blit.endEncoding()
         }
 
@@ -384,6 +387,7 @@ final class FramePredictor {
                 blit.copy(from: fc1, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                           sourceSize: MTLSize(width: meshW, height: meshH, depth: 1),
                           to: pf, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+                blit.copy(from: globalFlowBuf, sourceOffset: 0, to: prevGlobalFlowBuf, destinationOffset: 0, size: 32)
                 blit.endEncoding()
             }
             encodeMeshAndSynth(cb, yB: yB, cB: cB, hud: h1, mf: mf, ta: ta, tb: tb, dt: dt, oY: oY0, oC: oC0, wp: &wp)
@@ -537,10 +541,13 @@ final class FramePredictor {
 
         // 4) Estimate dominant global camera/background motion vector (vCam, ~0.015 ms) so both Z-buffer
         //    priority and disocclusion hole-filling work identically for driving AND third-person camera orbits!
+        var hasPrevG: Int32 = useTemp
         e.setComputePipelineState(pGlobalFlow)
         e.setTexture(fc1, index: 0); e.setTexture(hOut, index: 1)
         e.setBuffer(globalFlowBuf, offset: 0, index: 0)
         e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 1)
+        e.setBuffer(prevGlobalFlowBuf, offset: 0, index: 2)
+        e.setBytes(&hasPrevG, length: 4, index: 3)
         e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
@@ -588,6 +595,7 @@ final class FramePredictor {
             e2.setTexture(yB, index: 0); e2.setTexture(cB, index: 1); e2.setTexture(ta, index: 2)
             e2.setTexture(hud, index: 3); e2.setTexture(yB, index: 4); e2.setTexture(cB, index: 5)
             e2.setTexture(oY, index: 6); e2.setTexture(oC, index: 7); e2.setTexture(mf, index: 8)
+            e2.setBuffer(globalFlowBuf, offset: 0, index: 1)
             disp(e2, pSynth, width, height)
             e2.endEncoding()
         }
@@ -1002,10 +1010,28 @@ final class FramePredictor {
     // Estimates the dominant global background/camera velocity vCam (in full-res pixels) on a 16x16 grid
     // via Weiszfeld geometric median (~0.015 ms). Distinguishes foreground objects (cars AND third-person player!)
     // from background camera panning identically in every game genre.
+    static inline float effectiveWarpPhase(float t, float4 g0, float4 g1) {
+        float tBase = t * g0.z;
+        float decel = g1.x;
+        float revScale = g1.y;
+        float sCam = g1.z;
+        float brakeScale = revScale;
+        if (decel > 0.5 && sCam > 0.5 && tBase > 0.01) {
+            // Exact constant-deceleration stopping integral: glides into camera stops instead of overshooting!
+            float tStop = sCam / decel;
+            float tLim = min(tBase, tStop);
+            float kinScale = (tLim / tBase) * (1.0 - 0.5 * decel * tLim / sCam);
+            brakeScale *= clamp(kinScale, 0.12, 1.0);
+        }
+        return tBase * brakeScale;
+    }
+
     kernel void estimateGlobalFlow(texture2d<float, access::read> flowFine [[texture(0)]],
                                    texture2d<float, access::sample> hudMap [[texture(1)]],
                                    device float4 *gOut [[buffer(0)]],
                                    constant WarpP &p [[buffer(1)]],
+                                   device const float4 *gPrev [[buffer(2)]],
+                                   constant int &hasPrevG [[buffer(3)]],
                                    uint tid [[thread_index_in_threadgroup]]) {
         threadgroup float2 samples[256];
         threadgroup uint valid[256];
@@ -1060,7 +1086,42 @@ final class FramePredictor {
             // Only damps warp phase if optical flow catastrophically breaks down (< 18% coherent across the frame,
             // e.g. missed scene cut / menu flash). Normal & fast gameplay is 40-98% -> globalConf = 1.0!
             float globalConf = clamp((validFrac - 0.06) / 0.12, 0.0, 1.0);
+            // Measure pan coherence (low spread relative to |vCam| = true camera turn/pan; high spread = radial driving)
+            float spread = 0.0;
+            if (cnt > 4.0) {
+                for (uint i = 0u; i < 256u; i++) {
+                    if (valid[i] == 1u) spread += length(samples[i] - med);
+                }
+                spread /= cnt;
+            }
+            float sCur = length(med);
+            float isPan = (sCur > 6.0 && spread < 0.72 * sCur) ? 1.0 : 0.0;
             gOut[0] = float4(med.x, med.y, globalConf, cnt);
+
+            float decel = 0.0;
+            float revScale = 1.0;
+            if (hasPrevG != 0) {
+                float2 vPrev = gPrev[0].xy;
+                float sPrev = length(vPrev);
+                float prevWasPan = gPrev[1].w;
+                // Only engage camera-stop braking on genuine coherent camera pans/turns (never radial driving jitter!)
+                if (prevWasPan > 0.5 && sPrev > 8.0) {
+                    if (sCur > 0.5) {
+                        float cosT = dot(med, vPrev) / (sCur * sPrev);
+                        float drop = sPrev - sCur;
+                        if (cosT > 0.25 && drop > 3.0 && sCur < 0.88 * sPrev) {
+                            decel = drop * 1.25f;
+                        }
+                        if (cosT < 0.30 && sPrev > 10.0) {
+                            float turn = clamp((0.30 - cosT) / 1.10, 0.0, 1.0);
+                            revScale = 1.0 - 0.42f * turn;
+                        }
+                    } else {
+                        decel = sPrev * 1.25f;
+                    }
+                }
+            }
+            gOut[1] = float4(decel, revScale, sCur, isPan);
         }
     }
 
@@ -1172,7 +1233,7 @@ final class FramePredictor {
         float2 s0 = float2(tV[0]) * invMesh * (size - 1.0) + 0.5;
         float2 s1 = float2(tV[1]) * invMesh * (size - 1.0) + 0.5;
         float2 s2 = float2(tV[2]) * invMesh * (size - 1.0) + 0.5;
-        float tEff = p.t * gFlow[0].z;
+        float tEff = effectiveWarpPhase(p.t, gFlow[0], gFlow[1]);
         float2 d0 = s0 + tEff * f0.xy;
         float2 d1 = s1 + tEff * f1.xy;
         float2 d2 = s2 + tEff * f2.xy;
@@ -1190,7 +1251,7 @@ final class FramePredictor {
         out.pos = float4(dstPos.x/size.x*2.0 - 1.0, 1.0 - dstPos.y/size.y*2.0, clamp(1.0 - fc.z/10000.0, 0.001, 0.999), 1.0);
         out.srcPos = srcPos;
         // Store motion-parallax from background camera so fillFlowHoles always fills holes with BACKGROUND!
-        out.speed = (fc.z >= 5500.0) ? 500.0 : (length(fc.xy - vCam) * max(p.t, 0.25));
+        out.speed = (fc.z >= 5500.0) ? 500.0 : (length(fc.xy - vCam) * max(tEff, 0.25));
         return out;
     }
     fragment float4 meshWarpFrag(MeshVOut in [[stage_in]]) {
@@ -1256,7 +1317,9 @@ final class FramePredictor {
                                 texture2d<float, access::write> outC [[texture(7)]],
                                 texture2d<float, access::sample> meshField [[texture(8)]],
                                 constant WarpP &p [[buffer(0)]],
+                                device const float4 *gFlow [[buffer(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
+        float tEff = effectiveWarpPhase(p.t, gFlow[0], gFlow[1]);
         if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float2 size = float2(p.w, p.h), inv = 1.0 / size;
@@ -1292,10 +1355,10 @@ final class FramePredictor {
         // Surgical HUD source-guard: fast L2-cached 480x270 meshField pre-filter (~99% of pixels skip
         // full-res hudMap reads completely!), then verifies confirmed static HUD (srcHud >= 0.88) in Frame B!
         bool hitHud = false;
-        if (hud < 0.48 && p.t > 0.05 && dot(u, u) > (49.0 * p.t * p.t)) {
+        if (hud < 0.48 && tEff > 0.05 && dot(u, u) > (49.0 * tEff * tEff)) {
             float4 srcMF = meshField.sample(s, uv);
             if (srcMF.z >= 5500.0) {
-                float2 vBg = -u / p.t;
+                float2 vBg = -u / tEff;
                 if (length(srcMF.xy - vBg) > 10.0) {
                     float srcHud = hudMap.sample(s, uv).r;
                     if (srcHud > 0.20 && srcHud < 0.88) {
@@ -1313,10 +1376,10 @@ final class FramePredictor {
         bool useCleanBg = false;
         float2 cleanC = float2(0.5);
 
-        if ((isHole || hitHud) && p.t > 0.05) {
+        if ((isHole || hitHud) && tEff > 0.05) {
             // Occlusion & HUD-verified background inpainting: if srcPos in Frame B landed on a DIFFERENT
             // foreground object OR on a static HUD bar/icon, sample clean non-HUD background pixels matching vBg!
-            float2 vBg = -u / p.t;
+            float2 vBg = -u / tEff;
             float2 srcVel = meshField.sample(s, uv).xy;
             if (hitHud || length(srcVel - vBg) > 10.0) {
                 const float2 dirs[8] = {
