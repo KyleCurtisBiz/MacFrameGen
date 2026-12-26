@@ -60,7 +60,7 @@ final class Engine {
     private var cfgLock = os_unfair_lock()
     private var _genOn = true
     private var _mode: FrameGenMode = .predict2x
-    private var _upscaleOn = true
+    private var _upscaler: UpscalerMode = .neuralCrisp
     private var _evenPacing = true
     private var _turbo = true
     private var _windowVisible = true
@@ -73,10 +73,11 @@ final class Engine {
         get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _mode }
         set { os_unfair_lock_lock(&cfgLock); _mode = newValue; os_unfair_lock_unlock(&cfgLock) }
     }
-    var upscaleOn: Bool {
-        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _upscaleOn }
-        set { os_unfair_lock_lock(&cfgLock); _upscaleOn = newValue; os_unfair_lock_unlock(&cfgLock) }
+    var upscaler: UpscalerMode {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _upscaler }
+        set { os_unfair_lock_lock(&cfgLock); _upscaler = newValue; os_unfair_lock_unlock(&cfgLock) }
     }
+    var upscaleOn: Bool { upscaler.isActive }
     /// Only applies to Interpolation mode: shows every real frame a fixed delay after capture and puts the
     /// interpolated frame halfway before it. Prediction mode ALWAYS shows real frames immediately (~1.5 ms).
     var evenPacing: Bool {
@@ -604,9 +605,9 @@ final class Engine {
     }
 
     private func show(_ buf: CVPixelBuffer, capturedAt: Double?, due: Double = 0, kind: String = "R", gpuDone: DispatchSemaphore? = nil) {
-        let doUp = upscaleOn
+        let upMode = upscaler
         let tSubmit = hostNow()
-        let res = display.present(buf, upscale: doUp) { [weak self] gpuMs, finishedAt in
+        let res = display.present(buf, upscaler: upMode) { [weak self] gpuMs, finishedAt in
             gpuDone?.signal()
             guard let self else { return }
             self.lock.lock()
@@ -658,10 +659,10 @@ final class Engine {
             let m = v.reduce(0, +) / Double(v.count)
             return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
         }
-        let m = mode, gOn = genOn
+        let m = mode, gOn = genOn, upMode = upscaler
         let dispStr = upMs.isEmpty
-            ? (upscaleOn ? "metalFX idle" : "direct idle")
-            : String(format: "%@ %.1f ms", upscaleOn ? "metalFX" : "direct", med(upMs))
+            ? "\(upMode.shortTag) idle"
+            : String(format: "%@ %.1f ms", upMode.shortTag, med(upMs))
         let pacingStr: String = {
             switch m {
             case .metalInterp2x, .metalInterp4x: return "metal-interp"

@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", mode = "frameGenMode", upscale = "upscaler", tuneCard = "autoTuneMS213x"
+        static let gen = "frameGeneration", mode = "frameGenMode", upscaler = "upscalerMode", tuneCard = "autoTuneMS213x"
         static let turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         defaults.register(defaults: [
             Key.gen: true,
             Key.mode: FrameGenMode.metalInterp2x.rawValue,
-            Key.upscale: true,
+            Key.upscaler: UpscalerMode.neuralCrisp.rawValue,
             Key.tuneCard: true,
             Key.turbo: true,
             Key.even: true,
@@ -65,7 +65,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if let saved = defaults.string(forKey: Key.mode), let m = FrameGenMode(rawValue: saved) {
             engine.mode = m
         }
-        engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
+        if options.has("--no-upscale") {
+            engine.upscaler = .off
+        } else if let uStr = options.value("--upscaler"), let u = UpscalerMode(rawValue: uStr) {
+            engine.upscaler = u
+        } else if let saved = defaults.string(forKey: Key.upscaler), let u = UpscalerMode(rawValue: saved) {
+            engine.upscaler = u
+        } else {
+            engine.upscaler = .neuralCrisp
+        }
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
         hud.visible = defaults.bool(forKey: Key.display); hud.detailed = defaults.bool(forKey: Key.detail)
@@ -313,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switch key {
         case "g": toggleGen()
         case "m": cycleMode()
-        case "u": toggleUpscale()
+        case "u": cycleUpscaler()
         case "a": toggleSound()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
@@ -336,8 +344,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func selectPredict4x() { setMode(.predict4x) }
     @objc private func selectInterpolate() { setMode(.interpolate) }
 
+    private func setUpscaler(_ u: UpscalerMode) {
+        engine.upscaler = u
+        defaults.set(u.rawValue, forKey: Key.upscaler)
+        log("upscaler: \(u.label)")
+        hud.say("Upscaler: \(u.label)")
+    }
+
+    @objc private func cycleUpscaler() { setUpscaler(engine.upscaler.next) }
+    @objc private func selectUpNeuralCrisp() { setUpscaler(.neuralCrisp) }
+    @objc private func selectUpNeural() { setUpscaler(.neural) }
+    @objc private func selectUpMetalFXSharp() { setUpscaler(.metalFXSharp) }
+    @objc private func selectUpMetalFX() { setUpscaler(.metalFX) }
+    @objc private func selectUpOff() { setUpscaler(.off) }
+
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
-    @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast GPU mode \(engine.turbo ? "on" : "off")") }
     @objc private func toggleTuneCard() {
         let next = !defaults.bool(forKey: Key.tuneCard)
@@ -415,7 +436,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item(c, "Interpolate 60 fps (Apple)", #selector(selectInterpolate), "", bare: false, target: self)
         item(c, "Cycle Mode", #selector(cycleMode), "m", target: self)
         c.addItem(.separator())
-        item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
+        item(c, "Neural 4K Crisp (ArtCNN DS)", #selector(selectUpNeuralCrisp), "", bare: false, target: self)
+        item(c, "Neural 4K Natural (ArtCNN)", #selector(selectUpNeural), "", bare: false, target: self)
+        item(c, "MetalFX + Sharp (Fast)", #selector(selectUpMetalFXSharp), "", bare: false, target: self)
+        item(c, "Apple MetalFX (Classic)", #selector(selectUpMetalFX), "", bare: false, target: self)
+        item(c, "Upscaler Off (Catmull-Rom)", #selector(selectUpOff), "", bare: false, target: self)
+        item(c, "Cycle Upscaler", #selector(cycleUpscaler), "u", target: self)
+        c.addItem(.separator())
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
@@ -464,7 +491,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectPredict2x): item.state = engine.mode == .predict2x ? .on : .off
         case #selector(selectPredict4x): item.state = engine.mode == .predict4x ? .on : .off
         case #selector(selectInterpolate): item.state = engine.mode == .interpolate ? .on : .off
-        case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
+        case #selector(selectUpNeuralCrisp): item.state = engine.upscaler == .neuralCrisp ? .on : .off
+        case #selector(selectUpNeural): item.state = engine.upscaler == .neural ? .on : .off
+        case #selector(selectUpMetalFXSharp): item.state = engine.upscaler == .metalFXSharp ? .on : .off
+        case #selector(selectUpMetalFX): item.state = engine.upscaler == .metalFX ? .on : .off
+        case #selector(selectUpOff): item.state = engine.upscaler == .off ? .on : .off
         case #selector(toggleTuneCard): item.state = defaults.bool(forKey: Key.tuneCard) ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off

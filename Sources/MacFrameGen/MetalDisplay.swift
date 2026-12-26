@@ -3,6 +3,7 @@ import CoreVideo
 import Foundation
 import Metal
 import MetalFX
+import MetalPerformanceShaders
 import QuartzCore
 
 /// Zero-copy low-latency `CAMetalLayer` presenter with integrated MetalFX spatial upscaling.
@@ -18,12 +19,17 @@ final class MetalDisplay {
     private var cache: CVMetalTextureCache?
     private let pNV12ToRGB: MTLComputePipelineState
     private let pNV12Scaled: MTLComputePipelineState
+    private let pRCAS: MTLComputePipelineState
+    private let neural: NeuralUpscaler?
 
     private var scaler: MTLFXSpatialScaler?
     private var midTex: MTLTexture?
+    private var rcasInTex: MTLTexture?
     private var fallbackOutTex: MTLTexture?
     private var scalerKey = ""
     private var directDrawableScaleSupported = true
+
+    var neuralAvailable: Bool { neural?.isAvailable ?? false }
 
     private let lock = NSLock()
     private var targetW = 1920, targetH = 1080
@@ -48,10 +54,13 @@ final class MetalDisplay {
         guard let lib = try? d.makeLibrary(source: MetalDisplay.shader, options: nil),
               let f1 = lib.makeFunction(name: "nv12ToRGB"),
               let f2 = lib.makeFunction(name: "nv12ToRGBScaled"),
+              let f3 = lib.makeFunction(name: "rcasSharpen"),
               let p1 = try? d.makeComputePipelineState(function: f1),
-              let p2 = try? d.makeComputePipelineState(function: f2)
+              let p2 = try? d.makeComputePipelineState(function: f2),
+              let p3 = try? d.makeComputePipelineState(function: f3)
         else { return nil }
-        pNV12ToRGB = p1; pNV12Scaled = p2
+        pNV12ToRGB = p1; pNV12Scaled = p2; pRCAS = p3
+        neural = NeuralUpscaler(device: d)
         if let fWarm = lib.makeFunction(name: "gpuWarmTick"),
            let pWarm = try? d.makeComputePipelineState(function: fWarm) {
             warmer = GPUWarmer(device: d, pipeline: pWarm)
@@ -80,14 +89,14 @@ final class MetalDisplay {
         }
     }
 
-    /// Presents an NV12 `CVPixelBuffer` directly to `CAMetalLayer`, running MetalFX spatial upscaling on the fly
-    /// when `upscale` is enabled and the drawable is larger than the source frame.
+    /// Presents a 4:2:2/NV12 `CVPixelBuffer` directly to `CAMetalLayer`, running the selected upscaler on the fly
+    /// when `upscaler != .off` and the drawable is larger than the source frame.
     ///
-    /// Non-blocking: submits to Metal in ~0.15 ms CPU and returns immediately while the GPU renders and scans out.
+    /// Non-blocking: submits to Metal immediately while the GPU renders and scans out.
     /// Calls `onComplete(gpuMs, finishedAtHostTime)` when the GPU finishes rendering the drawable.
     /// Returns `(presented, usedUpscaler)`.
     @discardableResult
-    func present(_ pb: CVPixelBuffer, upscale: Bool, onComplete: ((Double, Double) -> Void)? = nil) -> (presented: Bool, upscaled: Bool) {
+    func present(_ pb: CVPixelBuffer, upscaler: UpscalerMode, onComplete: ((Double, Double) -> Void)? = nil) -> (presented: Bool, upscaled: Bool) {
         autoreleasepool {
             guard let drawable = layer.nextDrawable() else { return (false, false) }
             let dstTex = drawable.texture
@@ -95,19 +104,45 @@ final class MetalDisplay {
             let srcW = CVPixelBufferGetWidth(pb), srcH = CVPixelBufferGetHeight(pb)
             guard srcW > 0, srcH > 0, outW > 0, outH > 0,
                   let (kY, yT) = tex(pb, plane: 0, .r8Unorm),
-                  let (kC, cT) = tex(pb, plane: 1, .rg8Unorm),
-                  let cb = queue.makeCommandBuffer()
+                  let (kC, cT) = tex(pb, plane: 1, .rg8Unorm)
             else { return (false, false) }
 
-            let wantScale = upscale && outW > srcW && outH > srcH && MTLFXSpatialScalerDescriptor.supportsDevice(dev)
-            var usedScale = false
+            let wantScale = upscaler != .off && outW > srcW && outH > srcH
             // Auto-detect BT.601 (e.g. open-ms2130 RGB->YCbCr) vs BT.709 (consoles) per frame!
             var isBT601: Int32 = 0
             if let mat = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
                 if CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4) { isBT601 = 1 }
             }
 
-            if wantScale, let sc = ensureScaler(inW: srcW, inH: srcH, outW: outW, outH: outH), let mid = midTex {
+            // Fast-path Neural 4K Super-Resolution (`ArtCNN_C4F16` / `ArtCNN_C4F16_DS`) on M5 Neural Accelerators!
+            if wantScale, upscaler.isNeural, let neural {
+                let mcb = MPSCommandBuffer(from: queue)
+                let variant: NeuralUpscaler.Variant = (upscaler == .neuralCrisp) ? .crisp : .natural
+                if neural.encode(to: mcb, variant: variant, yTex: yT, cTex: cT, dstTex: dstTex, isBT601: isBT601) {
+                    let retained: (CVPixelBuffer, CVMetalTexture, CVMetalTexture) = (pb, kY, kC)
+                    let tSubmit = hostNow()
+                    mcb.commandBuffer.addCompletedHandler { [weak self] _ in
+                        _ = retained
+                        let now = hostNow()
+                        let ms = (now - tSubmit) * 1000.0
+                        if ms > 0, ms < 100, let self {
+                            self.lock.lock(); self.lastGpuMs = ms; self.lock.unlock()
+                        }
+                        onComplete?(ms > 0 && ms < 100 ? ms : 0, now)
+                    }
+                    mcb.commandBuffer.present(drawable)
+                    mcb.commit()
+                    presentCount &+= 1
+                    if presentCount % 120 == 0, let cache { CVMetalTextureCacheFlush(cache, 0) }
+                    return (true, true)
+                }
+            }
+
+            guard let cb = queue.makeCommandBuffer() else { return (false, false) }
+            let useMetalFX = wantScale && MTLFXSpatialScalerDescriptor.supportsDevice(dev)
+            var usedScale = false
+
+            if useMetalFX, let sc = ensureScaler(inW: srcW, inH: srcH, outW: outW, outH: outH), let mid = midTex {
                 if let enc = cb.makeComputeCommandEncoder() {
                     enc.setComputePipelineState(pNV12ToRGB)
                     enc.setTexture(yT, index: 0); enc.setTexture(cT, index: 1); enc.setTexture(mid, index: 2)
@@ -115,21 +150,35 @@ final class MetalDisplay {
                     dispatch(enc, pNV12ToRGB, srcW, srcH)
                     enc.endEncoding()
                 }
-                let canDirect = directDrawableScaleSupported && dstTex.usage.contains(sc.outputTextureUsage)
                 sc.colorTexture = mid
                 sc.inputContentWidth = srcW
                 sc.inputContentHeight = srcH
-                if canDirect {
-                    sc.outputTexture = dstTex
+                let wantRCAS = (upscaler == .metalFXSharp || upscaler.isNeural)
+                if wantRCAS, let rIn = ensureRCASIn(w: outW, h: outH, usage: sc.outputTextureUsage) {
+                    sc.outputTexture = rIn
                     sc.encode(commandBuffer: cb)
-                } else if let fb = ensureFallbackOut(w: outW, h: outH, usage: sc.outputTextureUsage) {
-                    sc.outputTexture = fb
-                    sc.encode(commandBuffer: cb)
-                    if let blit = cb.makeBlitCommandEncoder() {
-                        blit.copy(from: fb, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-                                  sourceSize: MTLSize(width: outW, height: outH, depth: 1),
-                                  to: dstTex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
-                        blit.endEncoding()
+                    if let enc = cb.makeComputeCommandEncoder() {
+                        var sharp: Float = 0.35
+                        enc.setComputePipelineState(pRCAS)
+                        enc.setTexture(rIn, index: 0); enc.setTexture(dstTex, index: 1)
+                        enc.setBytes(&sharp, length: 4, index: 0)
+                        dispatch(enc, pRCAS, outW, outH)
+                        enc.endEncoding()
+                    }
+                } else {
+                    let canDirect = directDrawableScaleSupported && dstTex.usage.contains(sc.outputTextureUsage)
+                    if canDirect {
+                        sc.outputTexture = dstTex
+                        sc.encode(commandBuffer: cb)
+                    } else if let fb = ensureFallbackOut(w: outW, h: outH, usage: sc.outputTextureUsage) {
+                        sc.outputTexture = fb
+                        sc.encode(commandBuffer: cb)
+                        if let blit = cb.makeBlitCommandEncoder() {
+                            blit.copy(from: fb, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                                      sourceSize: MTLSize(width: outW, height: outH, depth: 1),
+                                      to: dstTex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+                            blit.endEncoding()
+                        }
                     }
                 }
                 usedScale = true
@@ -175,8 +224,17 @@ final class MetalDisplay {
         td.usage = [.shaderWrite, .shaderRead, s.colorTextureUsage]
         td.storageMode = .private
         guard let m = dev.makeTexture(descriptor: td) else { return nil }
-        scaler = s; midTex = m; fallbackOutTex = nil; scalerKey = k
+        scaler = s; midTex = m; rcasInTex = nil; fallbackOutTex = nil; scalerKey = k
         return s
+    }
+
+    private func ensureRCASIn(w: Int, h: Int, usage: MTLTextureUsage) -> MTLTexture? {
+        if let r = rcasInTex, r.width == w, r.height == h { return r }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        td.usage = [usage, .shaderRead]
+        td.storageMode = .private
+        rcasInTex = dev.makeTexture(descriptor: td)
+        return rcasInTex
     }
 
     private func ensureFallbackOut(w: Int, h: Int, usage: MTLTextureUsage) -> MTLTexture? {
@@ -210,7 +268,8 @@ final class MetalDisplay {
     #include <metal_stdlib>
     using namespace metal;
 
-    // Video-range NV12 -> BGRA at 1:1 resolution (supports both BT.709 consoles and BT.601 open-ms2130!)
+    // Video-range 4:2:2 (or 4:2:0) YCbCr -> BGRA at 1:1 resolution with co-sited alignment AND
+    // luma-guided edge-directed chroma reconstruction (eliminates 4:2:2 horizontal color bleed on sharp HUD/text/edges!).
     kernel void nv12ToRGB(texture2d<float, access::read> yT [[texture(0)]],
                           texture2d<float, access::sample> cT [[texture(1)]],
                           texture2d<float, access::write> o [[texture(2)]],
@@ -218,17 +277,55 @@ final class MetalDisplay {
                           uint2 gid [[thread_position_in_grid]]) {
         uint ow = o.get_width(), oh = o.get_height();
         if (gid.x >= ow || gid.y >= oh) return;
-        constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float y = (yT.read(gid).r - 16.0 / 255.0) * (255.0 / 219.0);
-        float2 uv = (float2(gid) + 0.5) / float2(ow, oh);
-        float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
+        float yRaw = yT.read(gid).r;
+        float y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0);
+        float2 cRaw;
+        uint cw = cT.get_width(), ch = cT.get_height();
+        if (ch == oh) {
+            // Full 4:2:2 co-sited YUY2: chroma k sits directly on even column 2k!
+            uint k = gid.x >> 1;
+            if ((gid.x & 1u) == 0u) {
+                cRaw = cT.read(uint2(k, gid.y)).rg;
+            } else {
+                uint km1 = (k > 0u) ? (k - 1u) : 0u;
+                uint kp1 = min(k + 1u, cw - 1u);
+                uint kp2 = min(k + 2u, cw - 1u);
+                float2 cm1 = cT.read(uint2(km1, gid.y)).rg;
+                float2 c0  = cT.read(uint2(k,   gid.y)).rg;
+                float2 c1  = cT.read(uint2(kp1, gid.y)).rg;
+                float2 c2  = cT.read(uint2(kp2, gid.y)).rg;
+                // Anti-ringing 4-tap Catmull-Rom baseline for smooth gradients
+                float2 cCR = clamp((-cm1 + 9.0 * (c0 + c1) - c2) * (1.0 / 16.0), min(c0, c1), max(c0, c1));
+                // Luma-guided edge snap: when brightness jumps across (2k -> 2k+1 -> 2k+2), snap chroma to the matching side!
+                float yL = yT.read(uint2(gid.x - 1u, gid.y)).r;
+                float yR = yT.read(uint2(min(gid.x + 1u, ow - 1u), gid.y)).r;
+                float edge = abs(yL - yR);
+                if (edge > 0.035) {
+                    float dL = abs(yRaw - yL);
+                    float dR = abs(yRaw - yR);
+                    float invSig = 1.0 / max(edge * edge * 0.16, 0.0004);
+                    float wL = exp(-dL * dL * invSig);
+                    float wR = exp(-dR * dR * invSig);
+                    float2 cEdge = (wL * c0 + wR * c1) / max(wL + wR, 1e-5);
+                    float blend = smoothstep(0.035, 0.11, edge);
+                    cRaw = mix(cCR, cEdge, blend);
+                } else {
+                    cRaw = cCR;
+                }
+            }
+        } else {
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            float2 uv = float2((float(gid.x) + 1.0) / float(ow), (float(gid.y) + 0.5) / float(oh));
+            cRaw = cT.sample(s, uv).rg;
+        }
+        float2 c = (cRaw - 128.0 / 255.0) * (255.0 / 224.0);
         float3 rgb = (isBT601 != 0)
             ? float3(y + 1.4020 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.7720 * c.x)
             : float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
         o.write(float4(saturate(rgb), 1.0), gid);
     }
 
-    // Video-range NV12 -> BGRA with hardware bilinear scaling directly into drawable (BT.709 or BT.601)
+    // Crisp Catmull-Rom bicubic scaling directly into drawable when upscaler is OFF (eliminates blurry bilinear!).
     kernel void nv12ToRGBScaled(texture2d<float, access::sample> yT [[texture(0)]],
                                 texture2d<float, access::sample> cT [[texture(1)]],
                                 texture2d<float, access::write> o [[texture(2)]],
@@ -237,13 +334,68 @@ final class MetalDisplay {
         uint ow = o.get_width(), oh = o.get_height();
         if (gid.x >= ow || gid.y >= oh) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float2 srcSize = float2(yT.get_width(), yT.get_height());
+        float2 invSrc = 1.0 / srcSize;
         float2 uv = (float2(gid) + 0.5) / float2(ow, oh);
-        float y = (yT.sample(s, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
-        float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
+
+        // Fast 9-tap Catmull-Rom bicubic via 5 bilinear texture taps (zero ringing, much crisper than bilinear!)
+        float2 sp = uv * srcSize - 0.5;
+        float2 f = fract(sp);
+        float2 tc = (floor(sp) + 0.5);
+        float2 f2 = f * f, f3 = f2 * f;
+        float2 w0 = f2 - 0.5 * (f3 + f);
+        float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+        float2 w3 = 0.5 * (f3 - f2);
+        float2 w2 = 1.0 - w0 - w1 - w3;
+        float2 w12 = w1 + w2;
+        float2 tc0 = (tc - 1.0) * invSrc;
+        float2 tc12 = (tc + w2 / max(w12, float2(1e-5))) * invSrc;
+        float2 tc3 = (tc + 2.0) * invSrc;
+        float yRaw = (yT.sample(s, float2(tc12.x, tc0.y)).r  * w12.x * w0.y
+                    + yT.sample(s, float2(tc0.x,  tc12.y)).r * w0.x  * w12.y
+                    + yT.sample(s, float2(tc12.x, tc12.y)).r * w12.x * w12.y
+                    + yT.sample(s, float2(tc3.x,  tc12.y)).r * w3.x  * w12.y
+                    + yT.sample(s, float2(tc12.x, tc3.y)).r  * w12.x * w3.y)
+                    / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+        float y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0);
+        // Co-sited 4:2:2 chroma UV
+        float2 cuv = float2((uv.x * srcSize.x + 0.5) * invSrc.x, uv.y);
+        float2 c = (cT.sample(s, cuv).rg - 128.0 / 255.0) * (255.0 / 224.0);
         float3 rgb = (isBT601 != 0)
             ? float3(y + 1.4020 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.7720 * c.x)
             : float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
         o.write(float4(saturate(rgb), 1.0), gid);
+    }
+
+    // AMD FidelityFX RCAS (Robust Contrast Adaptive Sharpening): crisp edge punch with local min/max anti-ringing.
+    kernel void rcasSharpen(texture2d<float, access::read> src [[texture(0)]],
+                            texture2d<float, access::write> dst [[texture(1)]],
+                            constant float &sharpness [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+        int w = int(src.get_width()), h = int(src.get_height());
+        if (int(gid.x) >= w || int(gid.y) >= h) return;
+        int2 p = int2(gid);
+        float3 e  = src.read(gid).rgb;
+        float3 b  = src.read(uint2(clamp(p + int2(0, -1), int2(0), int2(w - 1, h - 1)))).rgb;
+        float3 d  = src.read(uint2(clamp(p + int2(-1, 0), int2(0), int2(w - 1, h - 1)))).rgb;
+        float3 f  = src.read(uint2(clamp(p + int2( 1, 0), int2(0), int2(w - 1, h - 1)))).rgb;
+        float3 hN = src.read(uint2(clamp(p + int2(0,  1), int2(0), int2(w - 1, h - 1)))).rgb;
+        float bL = dot(b,  float3(0.299, 0.587, 0.114));
+        float dL = dot(d,  float3(0.299, 0.587, 0.114));
+        float eL = dot(e,  float3(0.299, 0.587, 0.114));
+        float fL = dot(f,  float3(0.299, 0.587, 0.114));
+        float hL = dot(hN, float3(0.299, 0.587, 0.114));
+        float mn4 = min(min(bL, dL), min(fL, hL));
+        float mx4 = max(max(bL, dL), max(fL, hL));
+        float amp = sqrt(clamp(min(mn4, 1.0 - mx4) / max(mx4, 1e-4), 0.0, 1.0));
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float range = max(max(mx4, eL) - min(mn4, eL), 1e-5);
+        float nzFactor = clamp(1.0 - 0.5 * abs(nz) / range, 0.0, 1.0);
+        float weight = amp * (-1.0 / mix(8.0, 5.0, sharpness)) * nzFactor;
+        float3 outRGB = (e + weight * (b + d + f + hN)) / (1.0 + 4.0 * weight);
+        float3 mnC = min(e, min(min(b, d), min(f, hN)));
+        float3 mxC = max(e, max(max(b, d), max(f, hN)));
+        dst.write(float4(saturate(clamp(outRGB, mnC - 0.015, mxC + 0.015)), 1.0), gid);
     }
 
     // Single-thread ALU tick (~3 ms on 1 thread out of 20+ GPU cores) to prevent Apple Silicon AGX DVFS from

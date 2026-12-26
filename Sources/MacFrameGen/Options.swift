@@ -17,7 +17,9 @@ struct Options {
       --selftest-size <WxH>   size of the test stream (default 1920x1080)
       --selftest-seconds <n>  how long the self-test runs (default 6)
       --selftest-stress       restart the pipeline twice a second during the self-test
-      --no-upscale            start with the upscaler off
+      --upscaler <mode>       upscaler mode: neural-crisp (default, ArtCNN DS), neural (ArtCNN natural),
+                              metalfx-sharp (Apple MetalFX + RCAS), metalfx (Apple MetalFX), or off (Catmull-Rom)
+      --no-upscale            start with the upscaler off (same as --upscaler off)
       --no-turbo              start with GPU warmer off (saves ~8W on battery, slower GPU clocks)
       --pacing immediate      start with even frame pacing off (Interpolation mode only)
       --log <path>            where to write the stats log (default ~/Library/Logs/MacFrameGen/macframegen.log)

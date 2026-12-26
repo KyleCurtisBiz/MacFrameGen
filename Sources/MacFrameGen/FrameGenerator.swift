@@ -56,8 +56,21 @@ final class FrameGenerator {
         for p in 0..<2 {
             guard let s = CVPixelBufferGetBaseAddressOfPlane(src, p), let d = CVPixelBufferGetBaseAddressOfPlane(dst, p) else { continue }
             let ss = CVPixelBufferGetBytesPerRowOfPlane(src, p), ds = CVPixelBufferGetBytesPerRowOfPlane(dst, p)
-            let h = min(CVPixelBufferGetHeightOfPlane(src, p), CVPixelBufferGetHeightOfPlane(dst, p)), n = min(ss, ds)
-            for y in 0..<h { memcpy(d + y * ds, s + y * ss, n) }
+            let sh = CVPixelBufferGetHeightOfPlane(src, p), dh = CVPixelBufferGetHeightOfPlane(dst, p)
+            let n = min(ss, ds)
+            if sh == dh {
+                for y in 0..<dh { memcpy(d + y * ds, s + y * ss, n) }
+            } else if sh == dh * 2 {
+                // Downsample 4:2:2 chroma vertically -> 4:2:0 for Apple VideoToolbox
+                let sb = s.assumingMemoryBound(to: UInt8.self), db = d.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<dh {
+                    let r0 = sb + (y * 2) * ss, r1 = sb + (y * 2 + 1) * ss, rd = db + y * ds
+                    for x in 0..<n { rd[x] = UInt8((Int(r0[x]) + Int(r1[x]) + 1) >> 1) }
+                }
+            } else {
+                let h = min(sh, dh)
+                for y in 0..<h { memcpy(d + y * ds, s + y * ss, n) }
+            }
         }
         CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, [])
         return dst
