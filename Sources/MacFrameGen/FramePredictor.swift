@@ -1021,7 +1021,7 @@ final class FramePredictor {
             float tStop = sCam / decel;
             float tLim = min(tBase, tStop);
             float kinScale = (tLim / tBase) * (1.0 - 0.5 * decel * tLim / sCam);
-            brakeScale *= clamp(kinScale, 0.12, 1.0);
+            brakeScale *= clamp(kinScale, 0.04, 1.0);
         }
         return tBase * brakeScale;
     }
@@ -1095,7 +1095,7 @@ final class FramePredictor {
                 spread /= cnt;
             }
             float sCur = length(med);
-            float isPan = (sCur > 6.0 && spread < 0.72 * sCur) ? 1.0 : 0.0;
+            float isPan = (sCur > 2.0f && spread < 0.72 * sCur) ? 1.0 : 0.0;
             gOut[0] = float4(med.x, med.y, globalConf, cnt);
 
             float decel = 0.0;
@@ -1104,22 +1104,32 @@ final class FramePredictor {
                 float2 vPrev = gPrev[0].xy;
                 float sPrev = length(vPrev);
                 float prevWasPan = gPrev[1].w;
-                // Only engage camera-stop braking on genuine coherent camera pans/turns (never radial driving jitter!)
-                if (prevWasPan > 0.5 && sPrev > 8.0) {
+
+                // 1) Startup / ADS flick ramp: when camera suddenly starts moving from rest or surges >2x,
+                //    ease prediction in instead of overshooting 1-frame micro-adjustments! Sustained turns stay 1.0!
+                if (isPan > 0.5 && sCur > 4.0 && sPrev < 0.55 * sCur) {
+                    float ratio = clamp(sPrev / max(0.55 * sCur, 1.0), 0.0, 1.0);
+                    revScale = min(revScale, mix(0.0f, 1.0, ratio));
+                }
+
+                // 2) Full-range camera braking & reversal damping (down to 2.0 px/f for ADS micro-aiming!)
+                if (prevWasPan > 0.5 && sPrev > 2.0f) {
                     if (sCur > 0.5) {
                         float cosT = dot(med, vPrev) / (sCur * sPrev);
                         float drop = sPrev - sCur;
-                        if (cosT > 0.25 && drop > 3.0 && sCur < 0.88 * sPrev) {
-                            decel = drop * 1.25f;
+                        if (cosT > 0.25 && drop > 1.2 && sCur < 0.90 * sPrev) {
+                            decel = drop * 2.0f;
                         }
-                        if (cosT < 0.30 && sPrev > 10.0) {
-                            float turn = clamp((0.30 - cosT) / 1.10, 0.0, 1.0);
-                            revScale = 1.0 - 0.42f * turn;
+                        if (cosT < 0.35 && sPrev > 3.0f) {
+                            float turn = clamp((0.35 - cosT) / 1.15, 0.0, 1.0);
+                            revScale = min(revScale, 1.0 - 0.9f * turn);
                         }
                     } else {
-                        decel = sPrev * 1.25f;
+                        decel = sPrev * 2.0f;
                     }
                 }
+            } else if (isPan > 0.5 && sCur > 4.0) {
+                revScale = 0.0f;
             }
             gOut[1] = float4(decel, revScale, sCur, isPan);
         }
