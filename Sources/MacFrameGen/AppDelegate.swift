@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", mode = "frameGenMode", upscaler = "upscalerMode", tuneCard = "autoTuneMS213x"
+        static let gen = "frameGeneration", mode = "frameGenMode", upscaler = "upscalerMode", hdr = "hdrMode", tuneCard = "autoTuneMS213x"
         static let turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Key.gen: true,
             Key.mode: FrameGenMode.metalInterp2x.rawValue,
             Key.upscaler: UpscalerMode.neuralSharp.rawValue,
+            Key.hdr: HDRMode.balanced.rawValue,
             Key.tuneCard: true,
             Key.turbo: true,
             Key.even: true,
@@ -73,6 +74,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             engine.upscaler = u
         } else {
             engine.upscaler = .neuralSharp
+        }
+        if let hStr = options.value("--hdr"), let h = HDRMode(rawValue: hStr) {
+            engine.hdrMode = h
+        } else if let saved = defaults.string(forKey: Key.hdr), let h = HDRMode(rawValue: saved) {
+            engine.hdrMode = h
+        } else {
+            engine.hdrMode = .balanced
         }
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -287,6 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let boxH = boxW / aspect
         let rect = CGRect(x: (bounds.width - boxW) * 0.5, y: (bounds.height - boxH) * 0.5, width: boxW, height: boxH)
         let sc = window.screen?.backingScaleFactor ?? 2
+        if let scr = window.screen {
+            display.setDisplayEDR(current: scr.maximumExtendedDynamicRangeColorComponentValue,
+                                  potential: scr.maximumPotentialExtendedDynamicRangeColorComponentValue,
+                                  enabled: engine.hdrMode != .off)
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         display.layer.contentsScale = sc
@@ -322,6 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case "g": toggleGen()
         case "m": cycleMode()
         case "u": cycleUpscaler()
+        case "h": cycleHDR()
         case "a": toggleSound()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
@@ -357,6 +371,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func selectUpMetalFXSharp() { setUpscaler(.metalFXSharp) }
     @objc private func selectUpMetalFX() { setUpscaler(.metalFX) }
     @objc private func selectUpOff() { setUpscaler(.off) }
+
+    private func setHDR(_ h: HDRMode) {
+        engine.hdrMode = h
+        defaults.set(h.rawValue, forKey: Key.hdr)
+        if let scr = window.screen {
+            display.setDisplayEDR(current: scr.maximumExtendedDynamicRangeColorComponentValue,
+                                  potential: scr.maximumPotentialExtendedDynamicRangeColorComponentValue,
+                                  enabled: h != .off)
+        }
+        log("hdr: \(h.label)")
+        hud.say("HDR Boost: \(h.label)")
+    }
+
+    @objc private func cycleHDR() { setHDR(engine.hdrMode.next) }
+    @objc private func selectHDRBalanced() { setHDR(.balanced) }
+    @objc private func selectHDRVivid() { setHDR(.vivid) }
+    @objc private func selectHDROff() { setHDR(.off) }
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast GPU mode \(engine.turbo ? "on" : "off")") }
@@ -443,6 +474,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item(c, "Upscaler Off (Catmull-Rom)", #selector(selectUpOff), "", bare: false, target: self)
         item(c, "Cycle Upscaler", #selector(cycleUpscaler), "u", target: self)
         c.addItem(.separator())
+        item(c, "XDR HDR + Filmic (Balanced)", #selector(selectHDRBalanced), "", bare: false, target: self)
+        item(c, "XDR HDR + Filmic (Vivid)", #selector(selectHDRVivid), "", bare: false, target: self)
+        item(c, "HDR Boost Off (Standard SDR)", #selector(selectHDROff), "", bare: false, target: self)
+        item(c, "Cycle HDR Boost", #selector(cycleHDR), "h", target: self)
+        c.addItem(.separator())
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
@@ -496,6 +532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectUpMetalFXSharp): item.state = engine.upscaler == .metalFXSharp ? .on : .off
         case #selector(selectUpMetalFX): item.state = engine.upscaler == .metalFX ? .on : .off
         case #selector(selectUpOff): item.state = engine.upscaler == .off ? .on : .off
+        case #selector(selectHDRBalanced): item.state = engine.hdrMode == .balanced ? .on : .off
+        case #selector(selectHDRVivid): item.state = engine.hdrMode == .vivid ? .on : .off
+        case #selector(selectHDROff): item.state = engine.hdrMode == .off ? .on : .off
         case #selector(toggleTuneCard): item.state = defaults.bool(forKey: Key.tuneCard) ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off

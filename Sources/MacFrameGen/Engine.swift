@@ -61,6 +61,7 @@ final class Engine {
     private var _genOn = true
     private var _mode: FrameGenMode = .predict2x
     private var _upscaler: UpscalerMode = .neuralSharp
+    private var _hdrMode: HDRMode = .balanced
     private var _evenPacing = true
     private var _turbo = true
     private var _windowVisible = true
@@ -76,6 +77,10 @@ final class Engine {
     var upscaler: UpscalerMode {
         get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _upscaler }
         set { os_unfair_lock_lock(&cfgLock); _upscaler = newValue; os_unfair_lock_unlock(&cfgLock) }
+    }
+    var hdrMode: HDRMode {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _hdrMode }
+        set { os_unfair_lock_lock(&cfgLock); _hdrMode = newValue; os_unfair_lock_unlock(&cfgLock) }
     }
     var upscaleOn: Bool { upscaler.isActive }
     /// Only applies to Interpolation mode: shows every real frame a fixed delay after capture and puts the
@@ -606,8 +611,9 @@ final class Engine {
 
     private func show(_ buf: CVPixelBuffer, capturedAt: Double?, due: Double = 0, kind: String = "R", gpuDone: DispatchSemaphore? = nil) {
         let upMode = upscaler
+        let hdr = hdrMode
         let tSubmit = hostNow()
-        let res = display.present(buf, upscaler: upMode) { [weak self] gpuMs, finishedAt in
+        let res = display.present(buf, upscaler: upMode, hdr: hdr) { [weak self] gpuMs, finishedAt in
             gpuDone?.signal()
             guard let self else { return }
             self.lock.lock()
@@ -659,7 +665,13 @@ final class Engine {
             let m = v.reduce(0, +) / Double(v.count)
             return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
         }
-        let m = mode, gOn = genOn, upMode = upscaler
+        let m = mode, gOn = genOn, upMode = upscaler, hMode = hdrMode
+        let edr = display.liveEDRHeadroom
+        let hdrStr: String = {
+            if hMode == .off { return "sdr" }
+            if edr.potential > 1.01 { return String(format: "%@(%.1fx)", hMode.shortTag, edr.current) }
+            return "\(hMode.shortTag)(sdr-disp)"
+        }()
         let dispStr = upMs.isEmpty
             ? "\(upMode.shortTag) idle"
             : String(format: "%@ %.1f ms", upMode.shortTag, med(upMs))
@@ -671,10 +683,10 @@ final class Engine {
             }
         }()
         let dropStr = nDropDraw > 0 ? "  dropDraw \(nDropDraw)" : ""
-        let s = String(format: "%dx%d  [%@]  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.1f ms  %@  delay %.1f ms  %@  FG %@  %@%@",
+        let s = String(format: "%dx%d  [%@]  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.1f ms  %@  %@  delay %.1f ms  %@  FG %@  %@%@",
                        width, height, gOn ? m.shortTag : "off", nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "",
                        nShown, sd(showGaps), showGaps.filter { $0 > 25 }.count, nLateGen,
-                       med(arriveMs), med(genMs), dispStr, med(delayMs), pacingStr, gOn ? "on" : "OFF", turbo ? "gpu-warm" : "eco", dropStr)
+                       med(arriveMs), med(genMs), dispStr, hdrStr, med(delayMs), pacingStr, gOn ? "on" : "OFF", turbo ? "gpu-warm" : "eco", dropStr)
         if let h = frameLog, !logBuf.isEmpty, let d = logBuf.data(using: .utf8) { h.write(d) }
         logBuf = ""
         let out = Stats(real: nReal, generated: nGen, shown: nShown, longGaps: showGaps.filter { $0 > 25 }.count, late: nLateGen,

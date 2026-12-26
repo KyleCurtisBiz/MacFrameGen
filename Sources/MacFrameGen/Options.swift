@@ -19,6 +19,7 @@ struct Options {
       --selftest-stress       restart the pipeline twice a second during the self-test
       --upscaler <mode>       upscaler mode: neural-sharp (default, ArtCNN + RCAS), neural (ArtCNN natural),
                               metalfx-sharp (Apple MetalFX + RCAS), metalfx (Apple MetalFX), or off (Catmull-Rom)
+      --hdr <mode>            XDR HDR + filmic tone boost: balanced (default), vivid, or off (standard SDR)
       --no-upscale            start with the upscaler off (same as --upscaler off)
       --no-turbo              start with GPU warmer off (saves ~8W on battery, slower GPU clocks)
       --pacing immediate      start with even frame pacing off (Interpolation mode only)
