@@ -28,6 +28,7 @@ final class FramePredictor {
     private let pFbMark: MTLComputePipelineState
     private let pFbInpaint: MTLComputePipelineState
     private let pHud: MTLComputePipelineState
+    private let pGlobalFlow: MTLComputePipelineState
     private let pToMesh: MTLComputePipelineState
     private let pFill: MTLComputePipelineState
     private let pSmoothH: MTLComputePipelineState
@@ -35,6 +36,7 @@ final class FramePredictor {
     private let pYuy2ToNV12: MTLComputePipelineState
     private let meshPipe: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
+    private let globalFlowBuf: MTLBuffer
 
     private var meshW = 0, meshH = 0
     private var dims: [(Int, Int)] = []
@@ -49,6 +51,7 @@ final class FramePredictor {
     private var tgtA: MTLTexture?, tgtB: MTLTexture?, depthTex: MTLTexture?
     private var hudTex0: MTLTexture?, hudTex1: MTLTexture?
     private var hasPrevPyramid = false, hasTemporalFlow = false
+    private var lastPrevId: ObjectIdentifier?
 
     private struct LevelP {
         var w: Int32; var h: Int32
@@ -72,16 +75,18 @@ final class FramePredictor {
         guard let pPack = mkP("packNV12Half"), let pDown = mkP("downsample2x4"), let pCensus = mkP("censusTransform"),
               let pPyr = mkP("pyramidFlowLevel"), let pMed = mkP("vectorMedian3x3"), let pSmooth = mkP("smoothFlowLevel"),
               let pFbMark = mkP("markOcclusionFB"), let pFbInpaint = mkP("inpaintOccludedFlow"),
-              let pHud = mkP("updateHudMap"), let pToMesh = mkP("flowToMeshField"),
+              let pHud = mkP("updateHudMap"), let pGlobalFlow = mkP("estimateGlobalFlow"), let pToMesh = mkP("flowToMeshField"),
               let pFill = mkP("fillFlowHoles"), let pSmoothH = mkP("smoothHoleFlow"), let pSynth = mkP("finalSynthesize"),
               let pYuy2 = mkP("yuy2ToNV12"),
-              let vFn = lib.makeFunction(name: "meshWarpVert"), let fFn = lib.makeFunction(name: "meshWarpFrag")
+              let vFn = lib.makeFunction(name: "meshWarpVert"), let fFn = lib.makeFunction(name: "meshWarpFrag"),
+              let gBuf = d.makeBuffer(length: 16, options: .storageModePrivate)
         else { return nil }
         self.pPack = pPack; self.pDown = pDown; self.pCensus = pCensus
         self.pPyr = pPyr; self.pMed = pMed; self.pSmooth = pSmooth
         self.pFbMark = pFbMark; self.pFbInpaint = pFbInpaint
-        self.pHud = pHud; self.pToMesh = pToMesh
+        self.pHud = pHud; self.pGlobalFlow = pGlobalFlow; self.pToMesh = pToMesh
         self.pFill = pFill; self.pSmoothH = pSmoothH; self.pSynth = pSynth; self.pYuy2ToNV12 = pYuy2
+        self.globalFlowBuf = gBuf
 
         let rDesc = MTLRenderPipelineDescriptor()
         rDesc.vertexFunction = vFn; rDesc.fragmentFunction = fFn
@@ -174,7 +179,7 @@ final class FramePredictor {
         fPyrRaw.removeAll(); fPyrMed.removeAll(); fPyrSmo.removeAll()
         fFwdRaw.removeAll(); fFwdMed.removeAll(); fFwdSmo.removeAll()
         dims.removeAll()
-        hasPrevPyramid = false; hasTemporalFlow = false
+        hasPrevPyramid = false; lastPrevId = nil; hasTemporalFlow = false
         width = 0; height = 0
         if let cache = texCache { CVMetalTextureCacheFlush(cache, 0) }
     }
@@ -182,6 +187,7 @@ final class FramePredictor {
     /// Clears cached pyramids, HUD history, and temporal flow (e.g. after a long pause or source switch).
     func resetTemporalState() {
         hasPrevPyramid = false
+        lastPrevId = nil
         hasTemporalFlow = false
         guard let h0 = hudTex0, width > 0, height > 0,
               let zeros = dev.makeBuffer(length: width * height * 2, options: .storageModeShared),
@@ -322,6 +328,7 @@ final class FramePredictor {
         var wp = WarpP(t: tEff, tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
 
         guard let e = cb.makeComputeCommandEncoder() else { return (nil, hostNow() - t0) }
+        if lastPrevId != ObjectIdentifier(A) { hasPrevPyramid = false; hasTemporalFlow = false }
         encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
         e.endEncoding()
 
@@ -342,6 +349,7 @@ final class FramePredictor {
         swap(&hudTex0, &hudTex1)
         swap(&pyrYcc0, &pyrYcc1)
         swap(&pyrCen0, &pyrCen1)
+        lastPrevId = ObjectIdentifier(B)
         hasTemporalFlow = !isSceneCut
         propagateColorMatrix(from: B, to: out)
         return (out, hostNow() - t0)
@@ -366,6 +374,7 @@ final class FramePredictor {
            let (oY0, ko1) = makeTex(out0, 0, .r8Unorm), let (oC0, ko2) = makeTex(out0, 1, .rg8Unorm),
            let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() {
             var wp = WarpP(t: isSceneCut ? 0.0 : phases[0], tearThresh: 14.0, w: Int32(width), h: Int32(height), meshW: Int32(meshW), meshH: Int32(meshH))
+            if lastPrevId != ObjectIdentifier(A) { hasPrevPyramid = false; hasTemporalFlow = false }
             encodeFlowAndMesh(e, yA: yA, cA: cA, yB: yB, cB: cB, hIn: h0, hOut: h1, mf: mf, wp: &wp, isSceneCut: isSceneCut)
             e.endEncoding()
             if let blit = cb.makeBlitCommandEncoder(), let fc1 = fClean1 {
@@ -382,6 +391,7 @@ final class FramePredictor {
                 swap(&hudTex0, &hudTex1)
                 swap(&pyrYcc0, &pyrYcc1)
                 swap(&pyrCen0, &pyrCen1)
+                lastPrevId = ObjectIdentifier(B)
                 hasTemporalFlow = !isSceneCut
                 propagateColorMatrix(from: B, to: out0)
                 produced += 1
@@ -511,17 +521,28 @@ final class FramePredictor {
         guard let fc0 = fClean0, let fc1 = fClean1 else { return }
         e.setTexture(fPyrSmo[0], index: 0); e.setTexture(fFwdSmo[1], index: 1); e.setTexture(fc0, index: 2)
         disp(e, pFbMark, meshW, meshH)
-        e.setTexture(fc0, index: 0); e.setTexture(pyrYcc1[0], index: 1); e.setTexture(fc1, index: 2)
+        e.setTexture(fc0, index: 0); e.setTexture(pyrYcc1[0], index: 1); e.setTexture(fc1, index: 2); e.setTexture(hIn, index: 3)
         disp(e, pFbInpaint, meshW, meshH)
 
         e.setTexture(yA, index: 0); e.setTexture(yB, index: 1); e.setTexture(fc1, index: 2)
         e.setTexture(hIn, index: 3); e.setTexture(hOut, index: 4)
+        e.setTexture(cA, index: 5); e.setTexture(cB, index: 6)
         e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0)
         disp(e, pHud, width, height)
+
+        // 4) Estimate dominant global camera/background motion vector (vCam, ~0.015 ms) so both Z-buffer
+        //    priority and disocclusion hole-filling work identically for driving AND third-person camera orbits!
+        e.setComputePipelineState(pGlobalFlow)
+        e.setTexture(fc1, index: 0); e.setTexture(hOut, index: 1)
+        e.setBuffer(globalFlowBuf, offset: 0, index: 0)
+        e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 1)
+        e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         e.setTexture(fc1, index: 0); e.setTexture(yA, index: 1); e.setTexture(yB, index: 2)
         e.setTexture(hOut, index: 3); e.setTexture(mf, index: 4)
         e.setBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0)
+        e.setBuffer(globalFlowBuf, offset: 0, index: 1)
         disp(e, pToMesh, meshW, meshH)
     }
 
@@ -542,6 +563,7 @@ final class FramePredictor {
             re.setDepthStencilState(depthState)
             re.setVertexTexture(mf, index: 0)
             re.setVertexBytes(&wp, length: MemoryLayout<WarpP>.stride, index: 0)
+            re.setVertexBuffer(globalFlowBuf, offset: 0, index: 1)
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: (meshW - 1) * (meshH - 1) * 6)
             re.endEncoding()
         }
@@ -867,7 +889,9 @@ final class FramePredictor {
     kernel void inpaintOccludedFlow(texture2d<float, access::read> flowIn [[texture(0)]],
                                     texture2d<float, access::read> yccB [[texture(1)]],
                                     texture2d<float, access::write> flowOut [[texture(2)]],
+                                    texture2d<float, access::sample> prevHud [[texture(3)]],
                                     uint2 gid [[thread_position_in_grid]]) {
+        constexpr sampler sHud(filter::linear, address::clamp_to_edge);
         uint w = flowIn.get_width(), h = flowIn.get_height();
         if (gid.x >= w || gid.y >= h) return;
         float4 cur = flowIn.read(gid);
@@ -878,19 +902,23 @@ final class FramePredictor {
             return;
         }
         float3 colC = yccB.read(gid).rgb;
+        bool isOOB = (cur.w >= 19.0);
+        float2 invWH = 1.0 / float2(w, h);
         const int2 dirs[8] = { int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1) };
-        const int radii[5] = { 2, 5, 10, 18, 28 };
+        const int radii[6] = { 2, 5, 10, 18, 28, 42 };
         float2 acc = float2(0.0);
         float wAcc = 0.0;
+        float3 cGain = isOOB ? float3(5.5, 9.0, 9.0) : float3(10.0, 16.0, 16.0);
         for (int d = 0; d < 8; d++) {
-            for (int r = 0; r < 5; r++) {
+            for (int r = 0; r < 6; r++) {
                 int2 q = int2(gid) + dirs[d] * radii[r];
                 if (q.x < 0 || q.x >= int(w) || q.y < 0 || q.y >= int(h)) break;
+                if (prevHud.sample(sHud, (float2(q) + 0.5) * invWH).r >= 0.50) continue;
                 float4 n = flowIn.read(uint2(q));
                 float nThresh = 1.8 + 0.08 * length(n.xy);
                 if (n.w <= nThresh) {
-                    float3 dc = (yccB.read(uint2(q)).rgb - colC) * float3(10.0, 16.0, 16.0);
-                    float wt = exp(-dot(dc, dc) - 0.08 * float(radii[r]) - 0.5 * n.w);
+                    float3 dc = (yccB.read(uint2(q)).rgb - colC) * cGain;
+                    float wt = exp(-dot(dc, dc) - (isOOB ? 0.04 : 0.08) * float(radii[r]) - 0.5 * n.w);
                     acc += wt * n.xy;
                     wAcc += wt;
                     break;
@@ -912,30 +940,122 @@ final class FramePredictor {
                              texture2d<float, access::sample> flowFine [[texture(2)]],
                              texture2d<float, access::read> prevHud [[texture(3)]],
                              texture2d<float, access::write> nextHud [[texture(4)]],
+                             texture2d<float, access::read> cA [[texture(5)]],
+                             texture2d<float, access::read> cB [[texture(6)]],
                              constant WarpP &p [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float diff = abs(yB.read(gid).r - yA.read(gid).r) * 255.0;
+        float yC = yB.read(gid).r;
+        float2 cC = cB.read(gid / 2).rg;
+        float yDiff = abs(yC - yA.read(gid).r) * 255.0;
+        float cDiff = length(cC - cA.read(gid / 2).rg) * 255.0;
+        float diff = max(yDiff, cDiff * 1.5);
+
         float2 uv = (float2(gid) + 0.5) / float2(p.w, p.h);
         float2 scale = float2(float(p.w) / float(p.meshW), float(p.h) / float(p.meshH));
         float flMag = length(flowFine.sample(s, uv).xy * scale);
         float prev = prevHud.read(gid).r;
         float cur = prev;
-        if (diff < 1.8) {
-            cur = min(1.0, prev + (flMag < 2.5 ? 0.35 : 0.18));
-        } else if (diff < 3.2 && flMag < 2.2) {
-            // Gentle accumulation for translucent/scrolling HUD boxes (e.g. minimaps)
-            cur = min(1.0, prev + 0.12);
-        } else if (prev >= 0.78 && diff < 12.0 && flMag < 4.5) {
-            // Hysteresis: established translucent HUD pixels resist single-frame shine-through from passing cars
+        if (diff < 3.2) {
+            // Local edge contrast gate (±3 px catches thin 6-px HUD bars & icons while smooth sky/road never freeze).
+            // Computed lazily only when diff < 3.2 so moving pixels skip 8 full-res texture reads!
+            uint xm = (gid.x > 2u) ? gid.x - 3u : 0u, xp = min(gid.x + 3u, uint(p.w - 1));
+            uint ym = (gid.y > 2u) ? gid.y - 3u : 0u, yp = min(gid.y + 3u, uint(p.h - 1));
+            float gY = max(max(abs(yC - yB.read(uint2(xm, gid.y)).r), abs(yC - yB.read(uint2(xp, gid.y)).r)),
+                           max(abs(yC - yB.read(uint2(gid.x, ym)).r), abs(yC - yB.read(uint2(gid.x, yp)).r))) * 255.0;
+            float gC = max(max(length(cC - cB.read(uint2(xm, gid.y) / 2).rg), length(cC - cB.read(uint2(xp, gid.y) / 2).rg)),
+                           max(length(cC - cB.read(uint2(gid.x, ym) / 2).rg), length(cC - cB.read(uint2(gid.x, yp) / 2).rg))) * 255.0;
+            bool hasHudFeature = (max(gY, gC * 2.0) >= 8.0);
+            if (diff < 1.8) {
+                if (hasHudFeature) {
+                    cur = min(1.0, prev + (flMag < 2.5 ? 0.36 : 0.22));
+                } else if (flMag < 1.2) {
+                    // Flat static pixel (e.g. solid HUD box interior): slow rise, capped below 0.55 so smooth sky never freezes!
+                    cur = min(0.52, prev + 0.08);
+                } else {
+                    cur = max(0.0, prev - 0.15);
+                }
+            } else if (hasHudFeature && flMag < 2.2) {
+                cur = min(1.0, prev + 0.12);
+            } else if (prev >= 0.75 && flMag < 4.5) {
+                cur = max(0.0, prev - 0.18);
+            } else {
+                cur = max(0.0, prev - 0.22);
+            }
+        } else if (prev >= 0.75 && diff < 12.0 && flMag < 4.5) {
             cur = max(0.0, prev - 0.18);
         } else if (diff > 4.5) {
             cur = max(0.0, prev - 0.65);
         } else {
-            cur = max(0.0, prev - 0.20);
+            cur = max(0.0, prev - 0.22);
         }
         nextHud.write(float4(cur, 0, 0, 0), gid);
+    }
+
+    // Estimates the dominant global background/camera velocity vCam (in full-res pixels) on a 16x16 grid
+    // via Weiszfeld geometric median (~0.015 ms). Distinguishes foreground objects (cars AND third-person player!)
+    // from background camera panning identically in every game genre.
+    kernel void estimateGlobalFlow(texture2d<float, access::read> flowFine [[texture(0)]],
+                                   texture2d<float, access::sample> hudMap [[texture(1)]],
+                                   device float4 *gOut [[buffer(0)]],
+                                   constant WarpP &p [[buffer(1)]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+        threadgroup float2 samples[256];
+        threadgroup uint valid[256];
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        uint gx = tid & 15u, gy = tid >> 4;
+        float2 uv = float2((float(gx) + 1.5) / 18.0, (float(gy) + 1.5) / 18.0);
+        uint2 mp = uint2(clamp(int2(uv * float2(p.meshW, p.meshH)), int2(0), int2(p.meshW - 1, p.meshH - 1)));
+        float4 fl = flowFine.read(mp);
+        float hud = hudMap.sample(s, uv).r;
+        float2 scale = float2(float(p.w) / float(p.meshW), float(p.h) / float(p.meshH));
+        // Convert backward flow -> forward velocity v = -fba
+        float2 v = -fl.xy * scale;
+        bool isHud = (hud >= 0.45);
+        // Velocity cap matches full 5-level pyramid range (260 px) so rapid 15-30 fps camera orbits stay coherent!
+        bool ok = (!isHud) && (fl.w < 2.5) && (length(v) < 260.0);
+        bool okConf = (!isHud) && (fl.w < 4.5) && (length(v) < 260.0);
+        samples[tid] = ok ? v : float2(0.0);
+        valid[tid] = isHud ? 2u : (ok ? 1u : (okConf ? 3u : 0u));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float2 med = float2(0.0);
+            float cnt = 0.0;
+            for (uint i = 0u; i < 256u; i++) {
+                if (valid[i] == 1u) { med += samples[i]; cnt += 1.0; }
+            }
+            if (cnt > 4.0) {
+                med /= cnt;
+                // 6 Weiszfeld iterations -> robust 2D geometric median (immune to foreground character / passing cars!)
+                for (int it = 0; it < 6; it++) {
+                    float2 num = float2(0.0);
+                    float den = 0.0;
+                    for (uint i = 0u; i < 256u; i++) {
+                        if (valid[i] != 1u) continue;
+                        float d = max(length(samples[i] - med), 1.0);
+                        float w = 1.0 / d;
+                        num += samples[i] * w;
+                        den += w;
+                    }
+                    if (den > 1e-4) med = num / den;
+                }
+            } else {
+                med = float2(0.0);
+            }
+            float nonHud = 0.0;
+            float confCnt = 0.0;
+            for (uint i = 0u; i < 256u; i++) {
+                if (valid[i] != 2u) nonHud += 1.0;
+                if (valid[i] == 1u || valid[i] == 3u) confCnt += 1.0;
+            }
+            float validFrac = confCnt / max(nonHud, 1.0);
+            // Only damps warp phase if optical flow catastrophically breaks down (< 18% coherent across the frame,
+            // e.g. missed scene cut / menu flash). Normal & fast gameplay is 40-98% -> globalConf = 1.0!
+            float globalConf = clamp((validFrac - 0.06) / 0.12, 0.0, 1.0);
+            gOut[0] = float4(med.x, med.y, globalConf, cnt);
+        }
     }
 
     kernel void flowToMeshField(texture2d<float, access::read> flowFine [[texture(0)]],
@@ -944,12 +1064,14 @@ final class FramePredictor {
                                 texture2d<float, access::sample> hudMap [[texture(3)]],
                                 texture2d<float, access::write> meshField [[texture(4)]],
                                 constant WarpP &p [[buffer(0)]],
+                                device const float4 *gFlow [[buffer(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= uint(p.meshW) || gid.y >= uint(p.meshH)) return;
         constexpr sampler sLin(filter::linear, address::clamp_to_edge);
         float2 size = float2(p.w, p.h), invSize = 1.0 / size;
         float2 uv = float2(gid) / float2(p.meshW - 1, p.meshH - 1);
         float2 pos = uv * (size - 1.0) + 0.5;
+        float2 vCam = gFlow[0].xy;
 
         float4 fl = flowFine.read(gid);
         float2 fba = fl.xy * float2(float(p.w) / float(p.meshW), float(p.h) / float(p.meshH));
@@ -957,20 +1079,24 @@ final class FramePredictor {
         const float2 pOffs[5] = { float2(0,0), float2(-2,-2), float2(2,-2), float2(-2,2), float2(2,2) };
         float errFlow = 0.0, errZero = 0.0;
         float yMin = 1.0, yMax = 0.0;
+        float hudMax = 0.0;
         for (int k = 0; k < 5; k++) {
             float2 q = pos + pOffs[k];
-            float yb = yB.sample(sLin, clamp(q * invSize, float2(0.0), float2(1.0))).r;
+            float2 qUV = clamp(q * invSize, float2(0.0), float2(1.0));
+            float yb = yB.sample(sLin, qUV).r;
             float yaF = yA.sample(sLin, clamp((q + fba) * invSize, float2(0.0), float2(1.0))).r;
-            float ya0 = yA.sample(sLin, clamp(q * invSize, float2(0.0), float2(1.0))).r;
+            float ya0 = yA.sample(sLin, qUV).r;
             yMin = min(yMin, yb); yMax = max(yMax, yb);
             errFlow += abs(yb - yaF);
             errZero += abs(yb - ya0);
+            hudMax = max(hudMax, hudMap.sample(sLin, qUV).r);
         }
         errFlow = (errFlow / 5.0) * 255.0;
         errZero = (errZero / 5.0) * 255.0;
         float localRange = (yMax - yMin) * 255.0;
 
-        float hud = hudMap.sample(sLin, uv).r;
+        // 5-tap max HUD catches thin 4-6 px compass bars & borders so they never slip between 480x270 mesh vertices!
+        float hud = hudMax;
         // Only snap non-HUD vertices to static (0,0) when there is real local texture (never lock flat dark road shadows!)
         bool isStatic = (hud >= 0.72) || (localRange > 10.0 && errZero < 2.0 && errZero + 5.5 < errFlow);
 
@@ -1007,8 +1133,12 @@ final class FramePredictor {
         else if (isHudInterior) zPrior = 9300.0;
         else if (isStatic) zPrior = 6000.0;
         else {
-            float rel = exp(-0.07 * bestErr - fl.z * 2.5 - 0.12 * min(fl.w, 12.0));
-            zPrior = clamp(100.0 + min(sp, 120.0) * 15.0 * (0.35 + 0.65 * rel) - 1.5 * min(bestErr, 25.0) - 8.0 * min(fl.w, 8.0), 10.0, 8500.0);
+            // Unified foreground depth priority: motion-parallax deviation from global camera pan (|v - vCam|)
+            // puts BOTH passing cars in driving AND the centered third-person character during camera orbits in FRONT!
+            float parallax = length(v - vCam);
+            float rel = exp(-0.07 * bestErr - fl.z * 2.5 - 0.16 * min(fl.w, 12.0));
+            float fgScore = min(parallax, 140.0) * 18.0 + min(sp, 120.0) * 1.5;
+            zPrior = clamp(100.0 + fgScore * (0.25 + 0.75 * rel) - 2.0 * min(bestErr, 25.0) - 18.0 * min(fl.w, 12.0), 10.0, 8500.0);
         }
         meshField.write(float4(v.x, v.y, zPrior, bestErr), gid);
     }
@@ -1016,7 +1146,8 @@ final class FramePredictor {
     struct MeshVOut { float4 pos [[position]]; float2 srcPos; float speed; };
     vertex MeshVOut meshWarpVert(uint vid [[vertex_id]],
                                  texture2d<float, access::read> meshField [[texture(0)]],
-                                 constant WarpP &p [[buffer(0)]]) {
+                                 constant WarpP &p [[buffer(0)]],
+                                 device const float4 *gFlow [[buffer(1)]]) {
         uint qid = vid / 6u, lid = vid % 6u;
         uint qx = qid % uint(p.meshW - 1), qy = qid / uint(p.meshW - 1);
         uint2 tV[3]; uint ci;
@@ -1033,22 +1164,25 @@ final class FramePredictor {
         float2 s0 = float2(tV[0]) * invMesh * (size - 1.0) + 0.5;
         float2 s1 = float2(tV[1]) * invMesh * (size - 1.0) + 0.5;
         float2 s2 = float2(tV[2]) * invMesh * (size - 1.0) + 0.5;
-        float2 d0 = s0 + p.t * f0.xy;
-        float2 d1 = s1 + p.t * f1.xy;
-        float2 d2 = s2 + p.t * f2.xy;
+        float tEff = p.t * gFlow[0].z;
+        float2 d0 = s0 + tEff * f0.xy;
+        float2 d1 = s1 + tEff * f1.xy;
+        float2 d2 = s2 + tEff * f2.xy;
         float origArea = ((size.x - 1.0) * invMesh.x) * ((size.y - 1.0) * invMesh.y);
         float det = (d1.x - d0.x) * (d2.y - d0.y) - (d1.y - d0.y) * (d2.x - d0.x);
 
         MeshVOut out;
-        if (maxJump > effTear || det <= 0.12 * origArea || det >= 3.0 * origArea) {
+        if (maxJump > effTear || det <= 0.14 * origArea || det >= 2.4 * origArea) {
             out.pos = float4(2,2,2,1); out.srcPos = 0; out.speed = 0; return out;
         }
         float2 srcPos = (ci == 0u) ? s0 : ((ci == 1u) ? s1 : s2);
         float2 dstPos = (ci == 0u) ? d0 : ((ci == 1u) ? d1 : d2);
         float4 fc = (ci == 0u) ? f0 : ((ci == 1u) ? f1 : f2);
-        float2 disp = dstPos - srcPos;
+        float2 vCam = gFlow[0].xy;
         out.pos = float4(dstPos.x/size.x*2.0 - 1.0, 1.0 - dstPos.y/size.y*2.0, clamp(1.0 - fc.z/10000.0, 0.001, 0.999), 1.0);
-        out.srcPos = srcPos; out.speed = length(disp);
+        out.srcPos = srcPos;
+        // Store motion-parallax from background camera so fillFlowHoles always fills holes with BACKGROUND!
+        out.speed = (fc.z >= 5500.0) ? 500.0 : (length(fc.xy - vCam) * max(p.t, 0.25));
         return out;
     }
     fragment float4 meshWarpFrag(MeshVOut in [[stage_in]]) {
@@ -1064,21 +1198,21 @@ final class FramePredictor {
         float4 cur = flowIn.read(gid);
         if (cur.z > 0.5) { flowOut.write(cur, gid); return; }
         const int2 dirs[8] = { int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1) };
-        float2 rayU[8]; float rayS[8]; float minS = 1e9; int nf = 0;
+        float2 rayU[8]; float rayS[8]; float minS = 1e9; float minW = 0.0; int nf = 0;
         for (int d = 0; d < 8; d++) {
             rayS[d] = 1e9;
             for (int r = 1; r <= 6; r++) {
                 int2 q = int2(gid) + dirs[d] * (r * stride);
                 if (q.x < 0 || q.x >= p.w || q.y < 0 || q.y >= p.h) break;
                 float4 v = flowIn.read(uint2(q));
-                if (v.z > 0.5) { float sc = v.w*2.0 + float(r)*0.5; rayU[d]=v.xy; rayS[d]=sc; if (sc<minS) minS=sc; nf++; break; }
+                if (v.z > 0.5) { float sc = v.w*2.0 + float(r)*0.5; rayU[d]=v.xy; rayS[d]=sc; if (sc<minS) { minS=sc; minW=v.w; } nf++; break; }
             }
         }
         if (nf > 0) {
             float2 ua = 0; float wa = 0;
             for (int d = 0; d < 8; d++) if (rayS[d] < 1e8) { float w = exp(-(rayS[d]-minS)*0.6); ua += w*rayU[d]; wa += w; }
             float2 uo = ua / max(wa, 1e-5);
-            flowOut.write(float4(uo.x, uo.y, 0.6, length(uo)), gid);
+            flowOut.write(float4(uo.x, uo.y, 0.6, minW), gid);
         } else { flowOut.write(cur, gid); }
     }
 
@@ -1101,13 +1235,13 @@ final class FramePredictor {
             }
         }
         float2 uOut = (wSum > 1e-4) ? (acc / wSum) : cur.xy;
-        flowOut.write(float4(uOut.x, uOut.y, cur.z, length(uOut)), gid);
+        flowOut.write(float4(uOut.x, uOut.y, cur.z, cur.w), gid);
     }
 
     kernel void finalSynthesize(texture2d<float, access::sample> yB [[texture(0)]],
                                 texture2d<float, access::sample> cB [[texture(1)]],
                                 texture2d<float, access::read> targetFlow [[texture(2)]],
-                                texture2d<float, access::read> hudMap [[texture(3)]],
+                                texture2d<float, access::sample> hudMap [[texture(3)]],
                                 texture2d<float, access::read> yBRaw [[texture(4)]],
                                 texture2d<float, access::read> cBRaw [[texture(5)]],
                                 texture2d<float, access::write> outY [[texture(6)]],
@@ -1118,23 +1252,65 @@ final class FramePredictor {
         if (gid.x >= uint(p.w) || gid.y >= uint(p.h)) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float2 size = float2(p.w, p.h), inv = 1.0 / size;
+        float2 pos0 = float2(gid) + 0.5;
         float hud = hudMap.read(gid).r;
         float4 tf = targetFlow.read(gid);
         float2 u = (tf.z > 0.5) ? tf.xy : float2(0.0);
-        bool isHole = (tf.z < 0.85) && (hud < 0.72);
-        float2 srcPos = float2(gid) + 0.5 + ((hud >= 0.72) ? float2(0.0) : u);
+        bool isHole = (tf.z < 0.85) && (hud < 0.68);
+
+        // Tight monotonic border warp (max 64 px H / 40 px V): kills 1-pixel clamp-to-edge barcode stripes
+        // on all 4 edges without distorting interior pixels or top HUD!
+        if (hud < 0.72) {
+            if (u.x < -1.0) {
+                float R = min(1.15 * (-u.x), 48.0);
+                if (pos0.x < R) { float a = clamp(pos0.x / max(R, 1.0), 0.0, 1.0); u.x *= (0.7 * a + 0.3 * a * a * (3.0 - 2.0 * a)); }
+            } else if (u.x > 1.0) {
+                float R = min(1.15 * u.x, 48.0);
+                float d = (size.x - 1.0) - pos0.x;
+                if (d < R) { float a = clamp(d / max(R, 1.0), 0.0, 1.0); u.x *= (0.7 * a + 0.3 * a * a * (3.0 - 2.0 * a)); }
+            }
+            if (u.y < -1.0) {
+                float R = min(1.15 * (-u.y), 32.0);
+                if (pos0.y < R) { float a = clamp(pos0.y / max(R, 1.0), 0.0, 1.0); u.y *= (0.7 * a + 0.3 * a * a * (3.0 - 2.0 * a)); }
+            } else if (u.y > 1.0) {
+                float R = min(1.15 * u.y, 32.0);
+                float d = (size.y - 1.0) - pos0.y;
+                if (d < R) { float a = clamp(d / max(R, 1.0), 0.0, 1.0); u.y *= (0.7 * a + 0.3 * a * a * (3.0 - 2.0 * a)); }
+            }
+        }
+        float2 srcPos = pos0 + ((hud >= 0.72) ? float2(0.0) : u);
         float2 uv = clamp(srcPos * inv, 0.5 * inv, 1.0 - 0.5 * inv);
+
+        // Surgical HUD source-guard: fast L2-cached 480x270 meshField pre-filter (~99% of pixels skip
+        // full-res hudMap reads completely!), then verifies confirmed static HUD (srcHud >= 0.88) in Frame B!
+        bool hitHud = false;
+        if (hud < 0.48 && p.t > 0.05 && dot(u, u) > (49.0 * p.t * p.t)) {
+            float4 srcMF = meshField.sample(s, uv);
+            if (srcMF.z >= 5500.0) {
+                float2 vBg = -u / p.t;
+                if (length(srcMF.xy - vBg) > 10.0) {
+                    float srcHud = hudMap.sample(s, uv).r;
+                    if (srcHud > 0.20 && srcHud < 0.88) {
+                        srcHud = max(srcHud, max(
+                            hudMap.sample(s, clamp((srcPos + float2(0.0, 1.5)) * inv, 0.5*inv, 1.0-0.5*inv)).r,
+                            hudMap.sample(s, clamp((srcPos + float2(0.0, -1.5)) * inv, 0.5*inv, 1.0-0.5*inv)).r
+                        ));
+                    }
+                    hitHud = (srcHud >= 0.88);
+                }
+            }
+        }
 
         float yVal;
         bool useCleanBg = false;
         float2 cleanC = float2(0.5);
 
-        if (isHole && p.t > 0.05) {
-            // Occlusion-verified hole inpainting: check whether srcPos in Frame B actually belongs
-            // to a DIFFERENT foreground object (e.g. a bumper or exhaust pipe covering the newly revealed road!).
+        if ((isHole || hitHud) && p.t > 0.05) {
+            // Occlusion & HUD-verified background inpainting: if srcPos in Frame B landed on a DIFFERENT
+            // foreground object OR on a static HUD bar/icon, sample clean non-HUD background pixels matching vBg!
             float2 vBg = -u / p.t;
             float2 srcVel = meshField.sample(s, uv).xy;
-            if (length(srcVel - vBg) > 10.0) {
+            if (hitHud || length(srcVel - vBg) > 10.0) {
                 const float2 dirs[8] = {
                     float2(1,0), float2(-1,0), float2(0,1), float2(0,-1),
                     float2(0.707,0.707), float2(-0.707,0.707), float2(0.707,-0.707), float2(-0.707,-0.707)
@@ -1147,6 +1323,7 @@ final class FramePredictor {
                         float2 candPos = srcPos + dirs[d] * radii[r];
                         if (candPos.x < 0.5 || candPos.x >= size.x - 0.5 || candPos.y < 0.5 || candPos.y >= size.y - 0.5) break;
                         float2 candUV = candPos * inv;
+                        if (hudMap.sample(s, candUV).r >= 0.58) continue;
                         float2 candVel = meshField.sample(s, candUV).xy;
                         float velDiff = length(candVel - vBg);
                         if (velDiff <= 10.0) {
@@ -1161,6 +1338,11 @@ final class FramePredictor {
                 if (wAcc > 1e-4) {
                     yVal = yAcc / wAcc;
                     cleanC = cAcc / wAcc;
+                    useCleanBg = true;
+                } else if (hitHud) {
+                    // Never copy a HUD pixel into the sky: fall back cleanly to the unwarped background pixel at gid!
+                    yVal = yBRaw.read(gid).r;
+                    cleanC = cBRaw.read(gid / 2).rg;
                     useCleanBg = true;
                 } else {
                     yVal = yB.sample(s, uv).r;

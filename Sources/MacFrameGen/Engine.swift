@@ -67,6 +67,7 @@ final class Engine {
     private var card: CardSource?
 
     private var prev: CVPixelBuffer?, prevArrive = 0.0, prevCap = 0.0
+    private var predictorWarm = false        // tracks whether predictor temporal/HUD state matches recent frames
     private var interval = 1.0 / 30.0        // smoothed time between real frames
     private var latency = 0.050              // fixed capture-to-show delay for interpolation mode (seconds)
     private var readyHist: [Double] = []
@@ -126,7 +127,7 @@ final class Engine {
     func configure(width w: Int, height h: Int) throws {
         ingestLock.lock(); defer { ingestLock.unlock() }
         bumpEpoch()
-        prev = nil; lastSched = 0; readyHist.removeAll(); repeats.reset()
+        prev = nil; predictorWarm = false; lastSched = 0; readyHist.removeAll(); repeats.reset()
         generator.stop(); interpolatorReady = false
         if latencyActivity == nil {
             latencyActivity = ProcessInfo.processInfo.beginActivity(
@@ -236,6 +237,7 @@ final class Engine {
         // PATH A: Frame generation OFF -> present real frame immediately (~1.5 ms app delay).
         if !useGen {
             _ = bumpEpoch()
+            predictorWarm = false
             prev = cur; prevArrive = now; prevCap = cap
             showQ.async { self.show(cur, capturedAt: cap, kind: "R") }
             return
@@ -264,7 +266,14 @@ final class Engine {
             // If there was a long pause (>120 ms), reset temporal HUD/flow state and skip predicting across the gap.
             if gap >= 0.12 {
                 predictor.resetTemporalState()
+                predictorWarm = false
                 return
+            }
+            // If FG was just toggled ON or switched from Interpolation mode, wipe stale HUD/pyramid/flow state
+            // before predicting so we never compare against frames from seconds earlier!
+            if !predictorWarm {
+                predictor.resetTemporalState()
+                predictorWarm = true
             }
             guard let p else { return }
 
@@ -311,6 +320,7 @@ final class Engine {
         }
 
         // PATH C: Apple VideoToolbox Frame Interpolation (classic mode, upgraded with zero-copy MetalDisplay).
+        predictorWarm = false
         var mid: CVPixelBuffer?
         if let p = prev, gap < 0.12, gap > 0.022, ensureInterpolator(),
            let r = generator.interpolate(previous: p, at: prevArrive, current: cur, at: now) {
