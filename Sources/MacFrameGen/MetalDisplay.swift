@@ -73,7 +73,9 @@ final class MetalDisplay {
         layer.presentsWithTransaction = false
         layer.displaySyncEnabled = true
         layer.allowsNextDrawableTimeout = true
-        layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
+        // Console HDMI video is rendered for sRGB (~2.2 gamma); itur_709 applies a darker ~2.4 curve on macOS displays,
+        // crushing shadows (e.g. 32 -> 20). Tagging the layer sRGB restores true console shadow brightness.
+        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.contentsGravity = .resizeAspect
         layer.backgroundColor = CGColor.black
     }
@@ -383,7 +385,7 @@ final class MetalDisplay {
         o.write(float4(saturate(rgb), 1.0), gid);
     }
 
-    // AMD FidelityFX RCAS (Robust Contrast Adaptive Sharpening): crisp edge punch with local min/max anti-ringing.
+    // Luma-preserving AMD FidelityFX RCAS: crisp edge punch with local min/max anti-ringing and zero RGB color fringing.
     kernel void rcasSharpen(texture2d<float, access::read> src [[texture(0)]],
                             texture2d<float, access::write> dst [[texture(1)]],
                             constant float &sharpness [[buffer(0)]],
@@ -396,11 +398,12 @@ final class MetalDisplay {
         float3 d  = src.read(uint2(clamp(p + int2(-1, 0), int2(0), int2(w - 1, h - 1)))).rgb;
         float3 f  = src.read(uint2(clamp(p + int2( 1, 0), int2(0), int2(w - 1, h - 1)))).rgb;
         float3 hN = src.read(uint2(clamp(p + int2(0,  1), int2(0), int2(w - 1, h - 1)))).rgb;
-        float bL = dot(b,  float3(0.299, 0.587, 0.114));
-        float dL = dot(d,  float3(0.299, 0.587, 0.114));
-        float eL = dot(e,  float3(0.299, 0.587, 0.114));
-        float fL = dot(f,  float3(0.299, 0.587, 0.114));
-        float hL = dot(hN, float3(0.299, 0.587, 0.114));
+        constexpr float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+        float bL = dot(b,  lumaW);
+        float dL = dot(d,  lumaW);
+        float eL = dot(e,  lumaW);
+        float fL = dot(f,  lumaW);
+        float hL = dot(hN, lumaW);
         float mn4 = min(min(bL, dL), min(fL, hL));
         float mx4 = max(max(bL, dL), max(fL, hL));
         float amp = sqrt(clamp(min(mn4, 1.0 - mx4) / max(mx4, 1e-4), 0.0, 1.0));
@@ -408,10 +411,9 @@ final class MetalDisplay {
         float range = max(max(mx4, eL) - min(mn4, eL), 1e-5);
         float nzFactor = clamp(1.0 - 0.5 * abs(nz) / range, 0.0, 1.0);
         float weight = amp * (-1.0 / mix(8.0, 5.0, sharpness)) * nzFactor;
-        float3 outRGB = (e + weight * (b + d + f + hN)) / (1.0 + 4.0 * weight);
-        float3 mnC = min(e, min(min(b, d), min(f, hN)));
-        float3 mxC = max(e, max(max(b, d), max(f, hN)));
-        dst.write(float4(saturate(clamp(outRGB, mnC - 0.015, mxC + 0.015)), 1.0), gid);
+        float yOut = (eL + weight * (bL + dL + fL + hL)) / (1.0 + 4.0 * weight);
+        yOut = clamp(yOut, min(eL, mn4) - 0.015, max(eL, mx4) + 0.015);
+        dst.write(float4(saturate(e + (yOut - eL)), 1.0), gid);
     }
 
     // Single-thread ALU tick (~3 ms on 1 thread out of 20+ GPU cores) to prevent Apple Silicon AGX DVFS from
