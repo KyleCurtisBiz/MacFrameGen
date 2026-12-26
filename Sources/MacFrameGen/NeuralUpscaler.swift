@@ -50,7 +50,7 @@ enum UpscalerMode: String, CaseIterable {
     var isActive: Bool { self != .off }
 }
 
-/// Real-time 2x Neural Super-Resolution engine (`ArtCNN_C4F16` / `ArtCNN_C4F16_DS`, MIT license) accelerated on
+/// Real-time 2x Neural Super-Resolution engine (`ArtCNN_C4F16`, MIT license) accelerated on
 /// Apple Silicon GPU Neural Accelerators via `MPSGraph`.
 ///
 /// Pipeline per frame (single `MPSCommandBuffer`, zero intermediate RGB texture, zero `depthToSpace` pass):
@@ -61,7 +61,6 @@ enum UpscalerMode: String, CaseIterable {
 final class NeuralUpscaler {
     enum Variant: String {
         case natural = "ArtCNN_C4F16"
-        case crisp = "ArtCNN_C4F16_DS"
     }
 
     private let dev: MTLDevice
@@ -103,7 +102,7 @@ final class NeuralUpscaler {
             exeDir?.appendingPathComponent("../../../../Resources"),
         ].compactMap { $0 }
 
-        for v in [Variant.natural, Variant.crisp] {
+        for v in [Variant.natural] {
             let fileName = "\(v.rawValue).fp16.bin"
             for dir in searchDirs {
                 let url = dir.appendingPathComponent(fileName)
@@ -182,7 +181,7 @@ final class NeuralUpscaler {
     private func ensureExecutable(variant: Variant, width w: Int, height h: Int) -> MPSGraphExecutable? {
         let key = "\(variant.rawValue)-\(w)x\(h)"
         if let cached = execCache[key] { return cached }
-        guard let data = weightData[variant] ?? weightData[.natural] ?? weightData[.crisp] else { return nil }
+        guard let data = weightData[variant] ?? weightData[.natural] else { return nil }
         guard let exec = buildArtCNNGraph(data: data, width: w, height: h) else { return nil }
         // Keep cache bounded if window/source resolutions change repeatedly.
         if execCache.count >= 6 { execCache.removeAll() }

@@ -85,7 +85,10 @@ final class MS213xTuner {
 
     private func withDevice(_ body: (IOHIDDevice, Bool, Bool, Int) -> String?) -> String? {
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let match: [String: Any] = [kIOHIDVendorIDKey as String: 0x345F]
+        let match: [String: Any] = [
+            kIOHIDVendorIDKey as String: 0x345F,
+            kIOHIDPrimaryUsagePageKey as String: 0xFF00,
+        ]
         IOHIDManagerSetDeviceMatching(mgr, match as CFDictionary)
         guard IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { return nil }
         defer { IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone)) }
@@ -98,7 +101,8 @@ final class MS213xTuner {
             let mfg = (IOHIDDeviceGetProperty(dev, kIOHIDManufacturerKey as CFString) as? String) ?? ""
             let prod = (IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String) ?? ""
             let isOpen = mfg.hasPrefix("open-ms2130") || prod.hasPrefix("open-ms2130")
-            let maxLen = (IOHIDDeviceGetProperty(dev, kIOHIDMaxFeatureReportSizeKey as CFString) as? NSNumber)?.intValue ?? 8
+            let rawMaxLen = (IOHIDDeviceGetProperty(dev, kIOHIDMaxFeatureReportSizeKey as CFString) as? NSNumber)?.intValue ?? 8
+            let maxLen = min(max(rawMaxLen, 8), 1024)
 
             guard IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
             defer { IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone)) }
