@@ -3,6 +3,32 @@ import AVFoundation
 import QuartzCore
 import ScreenCaptureKit
 
+/// How the 16:9 console feed fits inside taller displays like the 16:10 MacBook Pro XDR screen (cycle with `Z`).
+enum DisplayFillMode: String, CaseIterable {
+    /// Exact 16:9 aspect ratio (zero distortion, full HUD, black bars top/bottom on 16:10 displays).
+    case fit = "fit"
+    /// Stretches 16:9 cleanly to fill 16:10 edge-to-edge (zero HUD cut off, ~11% taller).
+    case stretch = "stretch"
+    /// Zooms 16:9 to fill top-to-bottom with zero distortion (crops ~5% off left and right edges).
+    case zoom = "zoom"
+
+    var label: String {
+        switch self {
+        case .fit: return "Fit (16:9, No Distortion)"
+        case .stretch: return "Stretch to Fill (16:10)"
+        case .zoom: return "Zoom to Fill (Crop Sides)"
+        }
+    }
+
+    var next: DisplayFillMode {
+        switch self {
+        case .fit: return .stretch
+        case .stretch: return .zoom
+        case .zoom: return .fit
+        }
+    }
+}
+
 /// The window, the menus and the glue between the capture card and the engine.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -26,9 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var link: CADisplayLink?
     private let sourceMenu = NSMenu(title: "Source")
     private let defaults = UserDefaults.standard
+    private var fillMode: DisplayFillMode = .fit
 
     private enum Key {
-        static let gen = "frameGeneration", mode = "frameGenMode", upscaler = "upscalerMode", hdr = "hdrMode", tuneCard = "autoTuneMS213x"
+        static let gen = "frameGeneration", mode = "frameGenMode", upscaler = "upscalerMode", hdr = "hdrMode", fill = "displayFillMode", tuneCard = "autoTuneMS213x"
         static let turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -52,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Key.mode: FrameGenMode.metalInterp2x.rawValue,
             Key.upscaler: UpscalerMode.neuralSharp.rawValue,
             Key.hdr: HDRMode.balanced.rawValue,
+            Key.fill: DisplayFillMode.fit.rawValue,
             Key.tuneCard: true,
             Key.turbo: true,
             Key.even: true,
@@ -81,6 +109,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             engine.hdrMode = h
         } else {
             engine.hdrMode = .balanced
+        }
+        if let saved = defaults.string(forKey: Key.fill), let f = DisplayFillMode(rawValue: saved) {
+            fillMode = f
         }
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -156,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let videoView = NSView(frame: v.bounds)
         videoView.wantsLayer = true
         videoView.layer?.backgroundColor = NSColor.black.cgColor
+        videoView.layer?.masksToBounds = true
         videoView.autoresizingMask = [.width, .height]
         display.layer.frame = videoView.bounds
         display.layer.zPosition = -1
@@ -284,15 +316,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    /// Fits the CAMetalLayer to the largest aspect-correct box inside the window and sets its exact real pixel size
-    /// so MetalFX writes directly into the drawable with zero stretching or extra copy.
+    /// Fits, stretches, or zooms CAMetalLayer inside the window and updates its exact real pixel size + XDR EDR headroom.
     @objc private func updateOutputSize() {
         guard let v = window?.contentView, engine != nil else { return }
         let aspect: CGFloat = engine.height > 0 ? CGFloat(engine.width) / CGFloat(engine.height) : (16.0 / 9.0)
         let bounds = v.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let boxW = min(bounds.width, bounds.height * aspect)
-        let boxH = boxW / aspect
+        let boxW: CGFloat
+        let boxH: CGFloat
+        let gravity: CALayerContentsGravity
+        switch fillMode {
+        case .fit:
+            boxW = min(bounds.width, bounds.height * aspect)
+            boxH = boxW / aspect
+            gravity = .resizeAspect
+        case .stretch:
+            boxW = bounds.width
+            boxH = bounds.height
+            gravity = .resize
+        case .zoom:
+            boxW = max(bounds.width, bounds.height * aspect)
+            boxH = boxW / aspect
+            gravity = .resizeAspect
+        }
         let rect = CGRect(x: (bounds.width - boxW) * 0.5, y: (bounds.height - boxH) * 0.5, width: boxW, height: boxH)
         let sc = window.screen?.backingScaleFactor ?? 2
         if let scr = window.screen {
@@ -303,6 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         display.layer.contentsScale = sc
+        display.layer.contentsGravity = gravity
         display.layer.frame = rect
         CATransaction.commit()
         engine.setOutputPixels(Int((boxW * sc).rounded()), Int((boxH * sc).rounded()))
@@ -336,6 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case "m": cycleMode()
         case "u": cycleUpscaler()
         case "h": cycleHDR()
+        case "z": cycleFillMode()
         case "a": toggleSound()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
@@ -388,6 +436,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func selectHDRBalanced() { setHDR(.balanced) }
     @objc private func selectHDRVivid() { setHDR(.vivid) }
     @objc private func selectHDROff() { setHDR(.off) }
+
+    private func setFillMode(_ f: DisplayFillMode) {
+        fillMode = f
+        defaults.set(f.rawValue, forKey: Key.fill)
+        updateOutputSize()
+        log("screen fit: \(f.label)")
+        hud.say("Screen: \(f.label)")
+    }
+
+    @objc private func cycleFillMode() { setFillMode(fillMode.next) }
+    @objc private func selectFillFit() { setFillMode(.fit) }
+    @objc private func selectFillStretch() { setFillMode(.stretch) }
+    @objc private func selectFillZoom() { setFillMode(.zoom) }
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast GPU mode \(engine.turbo ? "on" : "off")") }
@@ -479,6 +540,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item(c, "HDR Boost Off (Standard SDR)", #selector(selectHDROff), "", bare: false, target: self)
         item(c, "Cycle HDR Boost", #selector(cycleHDR), "h", target: self)
         c.addItem(.separator())
+        item(c, "Screen: Fit (16:9)", #selector(selectFillFit), "", bare: false, target: self)
+        item(c, "Screen: Stretch to Fill (16:10)", #selector(selectFillStretch), "", bare: false, target: self)
+        item(c, "Screen: Zoom to Fill (Crop Sides)", #selector(selectFillZoom), "", bare: false, target: self)
+        item(c, "Cycle Screen Fit", #selector(cycleFillMode), "z", target: self)
+        c.addItem(.separator())
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
@@ -535,6 +601,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(selectHDRBalanced): item.state = engine.hdrMode == .balanced ? .on : .off
         case #selector(selectHDRVivid): item.state = engine.hdrMode == .vivid ? .on : .off
         case #selector(selectHDROff): item.state = engine.hdrMode == .off ? .on : .off
+        case #selector(selectFillFit): item.state = fillMode == .fit ? .on : .off
+        case #selector(selectFillStretch): item.state = fillMode == .stretch ? .on : .off
+        case #selector(selectFillZoom): item.state = fillMode == .zoom ? .on : .off
         case #selector(toggleTuneCard): item.state = defaults.bool(forKey: Key.tuneCard) ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off
