@@ -208,10 +208,14 @@ final class FramePredictor {
         guard let dst = newBuffer() else { return nil }
         let fmt = CVPixelBufferGetPixelFormatType(src)
         if fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 {
-            if copyYUY2ToNV12GPU(src, dst: dst, isUYVY: fmt == kCVPixelFormatType_422YpCbCr8) {
+            let isUYVY = (fmt == kCVPixelFormatType_422YpCbCr8)
+            if copyYUY2ToNV12GPU(src, dst: dst, isUYVY: isUYVY) {
                 propagateColorMatrix(from: src, to: dst)
                 return dst
             }
+            copyYUY2ToNV12CPU(src, dst: dst, isUYVY: isUYVY)
+            propagateColorMatrix(from: src, to: dst)
+            return dst
         }
         CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
         for p in 0..<2 {
@@ -241,11 +245,19 @@ final class FramePredictor {
         let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
         guard w == width, h == height, w >= 2 else { return false }
         var srcCV: CVMetalTexture?
+        var sTex: MTLTexture?
         // Map packed 4:2:2 buffer (4 bytes per 2 pixels) as (w/2 x h) RGBA8 texture:
         //   yuvs (YUY2): R=Y0, G=Cb, B=Y1, A=Cr
         //   2vuy (UYVY): R=Cb, G=Y0, B=Cr, A=Y1
         CVMetalTextureCacheCreateTextureFromImage(nil, cache, src, nil, .rgba8Unorm, w / 2, h, 0, &srcCV)
-        guard let srcCV, let sTex = CVMetalTextureGetTexture(srcCV),
+        if let srcCV { sTex = CVMetalTextureGetTexture(srcCV) }
+        if sTex == nil, let surf = CVPixelBufferGetIOSurface(src)?.takeUnretainedValue() {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w / 2, height: h, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = .shared
+            sTex = dev.makeTexture(descriptor: td, iosurface: surf, plane: 0)
+        }
+        guard let sTex,
               let (dY, ky) = makeTex(dst, 0, .r8Unorm), let (dC, kc) = makeTex(dst, 1, .rg8Unorm),
               let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder()
         else { return false }
@@ -258,6 +270,40 @@ final class FramePredictor {
         cb.waitUntilCompleted()
         _ = (srcCV, ky, kc)
         return cb.error == nil
+    }
+
+    private func copyYUY2ToNV12CPU(_ src: CVPixelBuffer, dst: CVPixelBuffer, isUYVY: Bool) {
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+        guard let sp = CVPixelBufferGetBaseAddress(src)?.assumingMemoryBound(to: UInt8.self),
+              let dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0)?.assumingMemoryBound(to: UInt8.self),
+              let dc = CVPixelBufferGetBaseAddressOfPlane(dst, 1)?.assumingMemoryBound(to: UInt8.self)
+        else { return }
+        let w = min(CVPixelBufferGetWidth(src), CVPixelBufferGetWidthOfPlane(dst, 0))
+        let h = min(CVPixelBufferGetHeight(src), CVPixelBufferGetHeightOfPlane(dst, 0))
+        let ss = CVPixelBufferGetBytesPerRow(src)
+        let ys = CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
+        let cs = CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
+        let oY0 = isUYVY ? 1 : 0, oCb = isUYVY ? 0 : 1, oY1 = isUYVY ? 3 : 2, oCr = isUYVY ? 2 : 3
+        for y in 0..<h {
+            let sRow = sp + y * ss
+            let yRow = dy + y * ys
+            let half = w >> 1
+            for x in 0..<half {
+                let b = x << 2
+                yRow[x << 1] = sRow[b + oY0]
+                yRow[(x << 1) + 1] = sRow[b + oY1]
+            }
+            if (y & 1) == 0 && (y + 1) < h {
+                let sRow1 = sp + (y + 1) * ss
+                let cRow = dc + (y >> 1) * cs
+                for x in 0..<half {
+                    let b = x << 2
+                    cRow[x << 1] = UInt8((Int(sRow[b + oCb]) + Int(sRow1[b + oCb]) + 1) >> 1)
+                    cRow[(x << 1) + 1] = UInt8((Int(sRow[b + oCr]) + Int(sRow1[b + oCr]) + 1) >> 1)
+                }
+            }
+        }
     }
 
     /// Fast single-command-buffer 2x prediction (computes flow + mesh + synthesizes `phase` in one GPU submit).
