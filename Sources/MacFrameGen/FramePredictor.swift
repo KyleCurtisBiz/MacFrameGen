@@ -52,6 +52,7 @@ final class FramePredictor {
     private var hudTex0: MTLTexture?, hudTex1: MTLTexture?
     private var hasPrevPyramid = false, hasTemporalFlow = false
     private var lastPrevId: ObjectIdentifier?
+    private var cacheFlushCount = 0
 
     private struct LevelP {
         var w: Int32; var h: Int32
@@ -352,6 +353,8 @@ final class FramePredictor {
         lastPrevId = ObjectIdentifier(B)
         hasTemporalFlow = !isSceneCut
         propagateColorMatrix(from: B, to: out)
+        cacheFlushCount &+= 1
+        if cacheFlushCount % 120 == 0, let cache = texCache { CVMetalTextureCacheFlush(cache, 0) }
         return (out, hostNow() - t0)
     }
 
@@ -423,6 +426,8 @@ final class FramePredictor {
             }
         }
         _ = (k1, k2, k3, k4)
+        cacheFlushCount &+= 1
+        if cacheFlushCount % 120 == 0, let cache = texCache { CVMetalTextureCacheFlush(cache, 0) }
         return (produced, hostNow() - t0)
     }
 
@@ -909,11 +914,12 @@ final class FramePredictor {
         float2 acc = float2(0.0);
         float wAcc = 0.0;
         float3 cGain = isOOB ? float3(5.5, 9.0, 9.0) : float3(10.0, 16.0, 16.0);
+        int rMax = isOOB ? 6 : 5;
         for (int d = 0; d < 8; d++) {
-            for (int r = 0; r < 6; r++) {
+            for (int r = 0; r < rMax; r++) {
                 int2 q = int2(gid) + dirs[d] * radii[r];
                 if (q.x < 0 || q.x >= int(w) || q.y < 0 || q.y >= int(h)) break;
-                if (prevHud.sample(sHud, (float2(q) + 0.5) * invWH).r >= 0.50) continue;
+                if (prevHud.sample(sHud, (float2(q) + 0.5) * invWH).r >= 0.20) continue;
                 float4 n = flowIn.read(uint2(q));
                 float nThresh = 1.8 + 0.08 * length(n.xy);
                 if (n.w <= nThresh) {
@@ -1118,7 +1124,9 @@ final class FramePredictor {
                     }
                 }
             }
-            if (hitDirs >= 3 || (hitDirs >= 2 && errZero < 6.0) || (nearHits >= 1 && errZero < 3.5 && length(fba) < 2.0)) {
+            // Require true enclosure (3+ compass directions, or 2 near perpendicular/opposite borders) so a
+            // thin center shooter crosshair NEVER creates a frozen halo in the surrounding world!
+            if (hitDirs >= 3 || (hitDirs >= 2 && nearHits >= 2 && errZero < 5.0)) {
                 isHudInterior = true;
             }
         }

@@ -22,9 +22,18 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private(set) var audioOut: AVCaptureAudioPreviewOutput?
     private(set) var summary = ""
     private let tuner = MS213xTuner()
-    private var didTune = false
-    var autoTuneMS213x = true
-    var onTunerLog: ((String) -> Void)?
+    private let stateLock = NSLock()
+    private var _didTune = false
+    private var _autoTuneMS213x = true
+    private var _onTunerLog: ((String) -> Void)?
+    var autoTuneMS213x: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _autoTuneMS213x }
+        set { stateLock.lock(); _autoTuneMS213x = newValue; stateLock.unlock() }
+    }
+    var onTunerLog: ((String) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onTunerLog }
+        set { stateLock.lock(); _onTunerLog = newValue; stateLock.unlock() }
+    }
 
     // MARK: Finding devices
 
@@ -73,7 +82,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func start(device: AVCaptureDevice, format f: Format, width: Int, height: Int, queue: DispatchQueue, engine: Engine) throws {
         stop()
         self.engine = engine
-        didTune = false
+        stateLock.lock(); _didTune = false; stateLock.unlock()
 
         session.beginConfiguration()
         for i in session.inputs { session.removeInput(i) }
@@ -141,16 +150,27 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     func stop() {
-        if didTune { tuner.restoreSync(); didTune = false }
+        stateLock.lock()
+        let shouldRestore = _didTune
+        _didTune = false
+        stateLock.unlock()
+        if shouldRestore { tuner.restoreSync() }
         if session.isRunning { session.stopRunning() }
         if audioSession.isRunning { audioSession.stopRunning() }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        if autoTuneMS213x && !didTune {
-            didTune = true
-            let logCb = onTunerLog
+        var shouldTune = false
+        var logCb: ((String) -> Void)?
+        stateLock.lock()
+        if _autoTuneMS213x && !_didTune {
+            _didTune = true
+            shouldTune = true
+            logCb = _onTunerLog
+        }
+        stateLock.unlock()
+        if shouldTune {
             tuner.tuneAsync { msg in logCb?(msg) }
         }
         var t = CMSampleBufferGetPresentationTimeStamp(sb)

@@ -28,6 +28,7 @@ final class MetalDisplay {
     private let lock = NSLock()
     private var targetW = 1920, targetH = 1080
     private var lastGpuMs = 0.0
+    private var presentCount = 0
     private var warmer: GPUWarmer?
 
     var lastRenderMs: Double {
@@ -62,7 +63,7 @@ final class MetalDisplay {
         layer.maximumDrawableCount = 2         // caps swapchain queue to lowest possible latency (verified -4.3 ms vs 3)
         layer.presentsWithTransaction = false
         layer.displaySyncEnabled = true
-        layer.allowsNextDrawableTimeout = false
+        layer.allowsNextDrawableTimeout = true
         layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
         layer.contentsGravity = .resizeAspect
         layer.backgroundColor = CGColor.black
@@ -154,6 +155,8 @@ final class MetalDisplay {
             }
             cb.present(drawable)
             cb.commit()
+            presentCount &+= 1
+            if presentCount % 120 == 0, let cache { CVMetalTextureCacheFlush(cache, 0) }
             return (true, usedScale)
         }
     }

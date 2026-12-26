@@ -46,18 +46,51 @@ final class Engine {
     private(set) var width = 0
     private(set) var height = 0
 
-    // Switches, safe to flip while running.
-    var genOn = true
-    var mode: FrameGenMode = .predict2x
-    var upscaleOn = true
+    // Switches, safe to flip while running (synchronized via cfgLock).
+    private var cfgLock = os_unfair_lock()
+    private var _genOn = true
+    private var _mode: FrameGenMode = .predict2x
+    private var _upscaleOn = true
+    private var _evenPacing = true
+    private var _turbo = true
+    private var _windowVisible = true
+
+    var genOn: Bool {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _genOn }
+        set { os_unfair_lock_lock(&cfgLock); _genOn = newValue; os_unfair_lock_unlock(&cfgLock) }
+    }
+    var mode: FrameGenMode {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _mode }
+        set { os_unfair_lock_lock(&cfgLock); _mode = newValue; os_unfair_lock_unlock(&cfgLock) }
+    }
+    var upscaleOn: Bool {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _upscaleOn }
+        set { os_unfair_lock_lock(&cfgLock); _upscaleOn = newValue; os_unfair_lock_unlock(&cfgLock) }
+    }
     /// Only applies to Interpolation mode: shows every real frame a fixed delay after capture and puts the
     /// interpolated frame halfway before it. Prediction mode ALWAYS shows real frames immediately (~1.5 ms).
-    var evenPacing = true
+    var evenPacing: Bool {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _evenPacing }
+        set { os_unfair_lock_lock(&cfgLock); _evenPacing = newValue; os_unfair_lock_unlock(&cfgLock) }
+    }
     /// Keeps the Apple Silicon GPU at peak P-state via a 1-thread Metal warmer (0% CPU spin, auto-stops when idle).
     /// Prevents AGX DVFS from downclocking ~4.5x during 33 ms gaps between 30 fps frames, slashing MetalFX from
     /// 2.7 ms -> 0.55 ms, Predict 2x from 7.6 ms -> 1.9 ms, Predict 4x from 13.4 ms -> 3.4 ms, and Apple VT from 15 ms -> 8.9 ms.
-    var turbo = true {
-        didSet { if !turbo { display.stopWarmGPU() } }
+    var turbo: Bool {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _turbo }
+        set {
+            os_unfair_lock_lock(&cfgLock); _turbo = newValue; os_unfair_lock_unlock(&cfgLock)
+            if !newValue { display.stopWarmGPU() }
+        }
+    }
+    /// False while the window is minimized, hidden, or on another Space: pauses GPU warming, prediction, and
+    /// drawable acquisition so minimized windows never burn GPU power or pile up queued frames.
+    var windowVisible: Bool {
+        get { os_unfair_lock_lock(&cfgLock); defer { os_unfair_lock_unlock(&cfgLock) }; return _windowVisible }
+        set {
+            os_unfair_lock_lock(&cfgLock); _windowVisible = newValue; os_unfair_lock_unlock(&cfgLock)
+            if !newValue { display.stopWarmGPU() }
+        }
     }
     private var latencyActivity: NSObjectProtocol?
 
@@ -172,9 +205,14 @@ final class Engine {
     /// Runs directly on the high-priority capture queue with zero CPU spinning. When `turbo` is enabled, a
     /// pipelined 1-thread Metal warmer holds the GPU out of idle DVFS sleep across 33 ms inter-frame gaps.
     func submit(_ pb: CVPixelBuffer, _ captured: Double) {
-        if turbo { display.warmGPU() }
+        let vis = windowVisible
+        if turbo && vis && (genOn || upscaleOn) {
+            display.warmGPU()
+        } else if !vis {
+            display.stopWarmGPU()
+        }
         ingestLock.lock()
-        ingest(pb, captured)
+        ingest(pb, captured, visible: vis)
         ingestLock.unlock()
     }
 
@@ -202,13 +240,20 @@ final class Engine {
     func newSourceBuffer() -> CVPixelBuffer? { predictor.newBuffer() }
     func copySourceBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? { predictor.copy(src) }
 
-    private func ingest(_ pb: CVPixelBuffer, _ captured: Double) {
+    private func ingest(_ pb: CVPixelBuffer, _ captured: Double, visible: Bool) {
         let now = hostNow()
         lock.lock(); nArrived += 1; lock.unlock()
+        if !visible {
+            // Window is minimized/hidden/off-Space: skip GPU work and drawable waits so we burn 0W and never leak queued buffers.
+            predictorWarm = false
+            prev = nil
+            return
+        }
         let cap = (captured > 0 && captured <= now && now - captured < 0.25) ? captured : now
         let diff = prev.map { RepeatDetector.difference($0, pb) } ?? 255
         if prev != nil { repeats.learn(diff) }
-        if prev != nil, cap - prevCap < repeats.maxHold, diff < repeats.threshold {
+        let isRepeat = (prev != nil && diff < repeats.threshold)
+        if isRepeat, cap - prevCap < repeats.maxHold {
             record("A,D,%.4f,%.4f,%.2f\n", now, cap, diff)
             return
         }
@@ -228,7 +273,9 @@ final class Engine {
         }
 
         let gap = prev == nil ? 0 : cap - prevCap
-        if prev != nil, gap > 0.004, gap < 0.2 { interval = interval * 0.8 + gap * 0.2 }
+        // Only update the smoothed game frame interval from genuinely new frames, never from forced maxHold
+        // timeout refreshes on a still/paused screen (otherwise interval drifts from 33.3 ms to 50 ms!).
+        if prev != nil, !isRepeat, gap > 0.004, gap < 0.2 { interval = interval * 0.8 + gap * 0.2 }
         let bright = nRealTotal % 15 == 0 ? Engine.meanBrightness(cur) : -1
         nRealTotal += 1
         lock.lock(); nReal += 1; arriveMs.append((now - cap) * 1000); if bright >= 0 { brightness = bright }; lock.unlock()
@@ -236,10 +283,13 @@ final class Engine {
 
         // PATH A: Frame generation OFF -> present real frame immediately (~1.5 ms app delay).
         if !useGen {
-            _ = bumpEpoch()
+            let epoch = bumpEpoch()
             predictorWarm = false
             prev = cur; prevArrive = now; prevCap = cap
-            showQ.async { self.show(cur, capturedAt: cap, kind: "R") }
+            showQ.async {
+                guard epoch == self.currentEpoch() else { return }
+                self.show(cur, capturedAt: cap, kind: "R")
+            }
             return
         }
 
@@ -253,11 +303,17 @@ final class Engine {
                 // Give the real frame's MetalFX pass (~0.55 ms warm / ~1.7 ms cold) exclusive GPU priority before
                 // launching optical flow so real frames hit the screen with minimal latency in BOTH 60 & 120 fps!
                 let dispDone = DispatchSemaphore(value: 0)
-                showQ.async { self.show(cur, capturedAt: cap, kind: "R", gpuDone: dispDone) }
+                showQ.async {
+                    guard epoch == self.currentEpoch() else { dispDone.signal(); return }
+                    self.show(cur, capturedAt: cap, kind: "R", gpuDone: dispDone)
+                }
                 _ = dispDone.wait(timeout: .now() + .milliseconds(activeMode == .predict2x ? 3 : 2))
             } else {
                 // In 120 fps eco mode (cold GPU), overlap real-frame display and flow immediately so frames don't go late.
-                showQ.async { self.show(cur, capturedAt: cap, kind: "R") }
+                showQ.async {
+                    guard epoch == self.currentEpoch() else { return }
+                    self.show(cur, capturedAt: cap, kind: "R")
+                }
             }
 
             let p = prev

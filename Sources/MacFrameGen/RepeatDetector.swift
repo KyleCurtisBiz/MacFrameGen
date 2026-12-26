@@ -25,6 +25,9 @@ struct RepeatDetector {
         recent.append(min(score, 50)); if recent.count > 90 { recent.removeFirst() }
         guard recent.count >= 45, recent.count % 15 == 0 else { return }
         let v = recent.sorted(), n = v.count
+        // If 80%+ of the window is still (pause menu, standing still, static screen), keep the previously
+        // learned repeat threshold instead of wiping it to 0 as moving frames age past the 80th percentile!
+        if v[n * 4 / 5] < 0.25 { return }
         var best = 0.0, at = 0.0
         for i in (n / 5)..<(n * 4 / 5) {
             let lo = v[i] + 0.02, hi = v[i + 1] + 0.02

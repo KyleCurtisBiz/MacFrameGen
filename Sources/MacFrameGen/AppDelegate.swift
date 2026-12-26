@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         nc.addObserver(self, selector: #selector(deviceConnected(_:)), name: AVCaptureDevice.wasConnectedNotification, object: nil)
         nc.addObserver(self, selector: #selector(deviceDisconnected(_:)), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
         nc.addObserver(self, selector: #selector(restartDevice), name: AVCaptureSession.runtimeErrorNotification, object: nil)
+        nc.addObserver(self, selector: #selector(updateVisibility), name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restartDevice), name: NSWorkspace.didWakeNotification, object: nil)
         startPreferredDevice()
     }
@@ -96,6 +97,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ n: Notification) { engine?.stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
     func windowDidResize(_ notification: Notification) { updateOutputSize() }
+    func windowDidMiniaturize(_ notification: Notification) { updateVisibility() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateVisibility() }
+
+    @objc private func updateVisibility() {
+        guard !options.has("--selftest"), let w = window, engine != nil else { return }
+        let vis = w.occlusionState.contains(.visible) && !w.isMiniaturized
+        engine.windowVisible = vis
+        link?.isPaused = !vis
+    }
 
     private func openLog() {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MacFrameGen")
@@ -175,6 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func start(_ device: AVCaptureDevice) {
         guard !starting else { return }
         starting = true
+        warning = nil; silentSeconds = 0; blackSeconds = 0
         showMessage("Starting \(device.localizedName)...")
         Task {
             defer { starting = false }
@@ -220,6 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func deviceDisconnected(_ n: Notification) {
         guard let d = n.object as? AVCaptureDevice, d == activeDevice else { return }
         engine.stop(); activeDevice = nil; card = nil; hud.live = false
+        warning = nil; silentSeconds = 0; blackSeconds = 0
         log("capture device disconnected")
         showMessage(AppDelegate.noCard)
     }
@@ -236,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func checkSignal(_ s: Engine.Stats) {
-        guard let d = activeDevice, !starting else { silentSeconds = 0; blackSeconds = 0; return }
+        guard let d = activeDevice, !starting, engine.windowVisible else { silentSeconds = 0; blackSeconds = 0; return }
         silentSeconds = s.arrived == 0 ? silentSeconds + 1 : 0
         blackSeconds = (s.arrived > 0 && s.brightness < 20) ? blackSeconds + 1 : 0
         var w: String?
@@ -403,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let adv = NSMenu(title: "Advanced")
         item(adv, "Tune MS213x Card for Low Latency", #selector(toggleTuneCard), "", bare: false, target: self)
-        item(adv, "Fast Interpolation (keeps one CPU core busy)", #selector(toggleTurbo), "", bare: false, target: self)
+        item(adv, "Fast GPU Mode (keeps GPU awake)", #selector(toggleTurbo), "", bare: false, target: self)
         item(adv, "Even Frame Pacing (Interpolation mode)", #selector(togglePacing), "", bare: false, target: self)
         adv.addItem(.separator())
         item(adv, "Show Detailed Numbers", #selector(toggleDetail), "", bare: false, target: self)

@@ -36,7 +36,7 @@ extension Engine {
         let asset = AVURLAsset(url: URL(fileURLWithPath: file))
         let sem = DispatchSemaphore(value: 0)
         var track: AVAssetTrack?
-        Task { track = try? await asset.loadTracks(withMediaType: .video).first; sem.signal() }
+        Task.detached { track = try? await asset.loadTracks(withMediaType: .video).first; sem.signal() }
         sem.wait()
         guard let track, let reader = try? AVAssetReader(asset: asset) else { return [] }
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
